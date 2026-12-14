@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.db
+*.sqlite
+.env
+.env.*
+providers.json
+*key*
+*secret*
+*token*
+*.pem
