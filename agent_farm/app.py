@@ -737,10 +737,13 @@ class Window(QMainWindow):
         page = QWidget(); lay = QVBoxLayout(page); lay.setSpacing(7)
         lay.addWidget(_text(
             "Test My Setup replays your rule over past windows, "
-            "deciding without seeing the ending and paying the next "
-            "minute's real asking price plus the fee. Net is what is "
-            "left after fees, and the later half shows whether it "
-            "only worked on older data. Doing nothing makes $0.",
+            "deciding without seeing the ending and paying the exact "
+            "next minute's asking price plus the fee, or no trade if "
+            "that minute is missing. History is a price screen, not "
+            "fill proof, because past order books are not available; "
+            "live fake money tests real fills. The later half shows "
+            "whether it only worked on older data. Doing nothing "
+            "makes $0.",
             "guide"))
         self.test_current = _text("", "evidence")
         lay.addWidget(self.test_current)
@@ -771,7 +774,7 @@ class Window(QMainWindow):
             "Graded trades appear below.", "hint")
         lay.addWidget(self.test_trades_label)
         self.test_trades = self._table(
-            ["Window", "Side", "Decided", "Filled +1 min", "Fee",
+            ["Window", "Side", "Decided", "Price +1 min", "Fee",
              "Result", "Paper"])
         self.test_trades.setMaximumHeight(104)
         lay.addWidget(self.test_trades)
@@ -781,8 +784,9 @@ class Window(QMainWindow):
         page = QWidget(); lay = QVBoxLayout(page); lay.setSpacing(7)
         lay.addWidget(_text(
             "Start Recording saves the current window, its target, "
-            "and its prices every 20 seconds, so you can watch it "
-            "and paper-trade it. Recording alone never trades.",
+            "its prices and its real order book every 20 seconds, so "
+            "fake orders meet contracts that were really there. "
+            "Recording alone never trades.",
             "guide"))
         row = QHBoxLayout()
         start = QPushButton("Start Recording")
@@ -804,18 +808,21 @@ class Window(QMainWindow):
     def _paper_page(self):
         page = QWidget(); lay = QVBoxLayout(page); lay.setSpacing(7)
         lay.addWidget(_text(
-            "Paper Yes or No puts fake money on the current window: "
-            "Yes wins at or above the target, No wins below it. "
-            "Trades are graded when the window ends, and Risk may "
-            "refuse one and say why.", "guide"))
+            "Paper Yes or No queues fake money on the current "
+            "window: Yes wins at or above the target, No wins below "
+            "it. At the next live check it takes only contracts "
+            "really in the order book at a price that still passes, "
+            "so it may fill partly or not at all. Trades are graded "
+            "when the window ends, and Risk may refuse one and say "
+            "why.", "guide"))
         self.paper_setup = _text("", "evidence")
         lay.addWidget(self.paper_setup)
         self.auto_box = QCheckBox(
             "Run my rule by itself, once per window, at its entry time")
         self.auto_box.setToolTip(
             "Off until you switch it on. It waits for the setup's "
-            "minutes-left, then decides on the first live poll. The "
-            "backtest is stricter: it fills a full minute later.")
+            "minutes-left, decides on the first live poll, then the "
+            "fake order meets the next check's real order book.")
         self.auto_box.setChecked(
             self.farm.get_setting("trading_auto") == "1")
         self.auto_box.toggled.connect(self._toggle_auto)
@@ -823,9 +830,9 @@ class Window(QMainWindow):
         row = QHBoxLayout()
         for label, fn, tip in (
                 ("Paper Yes", lambda: self._paper("yes"),
-                 "One fake-money Yes entry now, if Risk allows it."),
+                 "Queue one fake-money Yes order for the next real order book."),
                 ("Paper No", lambda: self._paper("no"),
-                 "One fake-money No entry now, if Risk allows it."),
+                 "Queue one fake-money No order for the next real order book."),
                 ("Run Edge Rule Now", self._edge_rule,
                  "Judge this live minute with your setup, whatever "
                  "the timing. Below your edge bar means no trade."),
@@ -1415,6 +1422,9 @@ class Window(QMainWindow):
             % ("no setup picked" if b["available"] is None
                else _money(b["available"]) + " available",
                _money(b["pnl"]), _money(b["fees"]), _money(b["vault"]),
+               (" %d fake order(s) waiting for the next book."
+                % len(t.paper_orders(state="pending")))
+               if t.paper_orders(state="pending") else
                " No trades yet." if not counts["paper"] else ""))
         trades = t.paper_trades()
         self._fill(self.paper_table,

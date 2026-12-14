@@ -40,6 +40,10 @@ BOOK = "kalshi-15m-paper"
 # Public data is paced by the app itself: one request start every
 # 0.55 seconds is under two a second, with backoff if asked to wait.
 REQUEST_INTERVAL = 0.55
+# Best 50 bid levels a side on every live check: real quantities for
+# paper fills without saving the whole book every 20 seconds on 8 GB.
+ORDERBOOK_DEPTH = 50
+BOOK_STALE_SECONDS = 90
 COMPARE_TIMINGS = (12, 10, 7, 5, 3)
 COMPARE_EDGES_PCT = (0, 2, 5, 8)
 
@@ -97,6 +101,18 @@ CREATE TABLE IF NOT EXISTS kalshi_paper(
  entry_ts REAL, entry_price REAL, entry_fee REAL, model_prob REAL,
  edge REAL, reason TEXT, exit_ts REAL, exit_price REAL, exit_fee REAL,
  pnl REAL, vault REAL DEFAULT 0, state TEXT);
+CREATE TABLE IF NOT EXISTS kalshi_orderbooks(
+ id INTEGER PRIMARY KEY, ticker TEXT, receipt_ts REAL, depth INTEGER,
+ yes_bids_json TEXT, no_bids_json TEXT);
+CREATE INDEX IF NOT EXISTS kalshi_book_ticker
+ ON kalshi_orderbooks(ticker, receipt_ts);
+CREATE TABLE IF NOT EXISTS kalshi_paper_orders(
+ id INTEGER PRIMARY KEY, book TEXT, ticker TEXT, side TEXT,
+ requested REAL, decision_ts REAL, decision_ask REAL, model_prob REAL,
+ edge REAL, min_edge REAL, reason TEXT, state TEXT, execution_ts REAL,
+ orderbook_id INTEGER, filled REAL DEFAULT 0, avg_price REAL,
+ worst_price REAL, fee REAL DEFAULT 0, levels_json TEXT,
+ outcome_reason TEXT, trade_id INTEGER);
 CREATE TABLE IF NOT EXISTS trading_audit(
  id INTEGER PRIMARY KEY, ts REAL, book TEXT, kind TEXT, reason TEXT,
  payload TEXT, prev_hash TEXT, hash TEXT);
@@ -305,6 +321,14 @@ class PublicMarkets:
         # No live window, no snapshot; the next poll picks it up.
         return live[0] if live else None
 
+    def orderbook(self, ticker, depth=ORDERBOOK_DEPTH):
+        """Current public book: real Yes and No bid levels with the
+        contract quantity at each price. Current only; the feed does
+        not serve past books, so history never invents depth."""
+        return self.getter(
+            KALSHI_BASE + "/markets/%s/orderbook?depth=%d"
+            % (urllib.parse.quote(ticker, safe=""), int(depth)))
+
     def settled_pages(self, limit=200, max_windows=None, min_close_ts=None):
         """Settled windows, newest first, paced by the shared getter.
         Only as many pages as the amount asked for needs."""
@@ -434,6 +458,69 @@ def taker_fee(contracts, price, multiplier=1.0):
     return round(total - cost, 6)
 
 
+def parse_orderbook(data):
+    """Verified public shape (2026-12-14): orderbook_fp with
+    yes_dollars / no_dollars, each [price, quantity] string pairs.
+    Bad levels are dropped, never repaired or invented."""
+    book = (data or {}).get("orderbook_fp") or {}
+    out = {}
+    for side in ("yes", "no"):
+        levels = []
+        for row in book.get(side + "_dollars") or []:
+            if len(row) < 2:
+                continue
+            price, qty = fnum(row[0]), fnum(row[1])
+            if price is not None and qty and 0 < price < 1 and qty > 0:
+                levels.append([round(price, 4), qty])
+        out[side] = sorted(levels)
+    return out
+
+
+def book_asks(book, side):
+    """Asks for one side from the other side's real bids: a No bid
+    at p is a Yes ask at 1-p, same quantity, and the reverse.
+    Cheapest ask first."""
+    opposite = book.get("no" if side == "yes" else "yes") or []
+    return [[round(1 - p, 4), q] for p, q in reversed(opposite)
+            if 0 < 1 - p < 1 and q > 0]
+
+
+def walk_book(asks, requested, passes, available=None):
+    """Immediate-or-cancel fake buy against recorded levels.
+
+    Only levels whose price still passes are taken, only the
+    quantity really there, and only what the paper money covers.
+    The published taker fee is applied to each level separately
+    and summed, so its centicent rounding is never hidden by
+    averaging first. The remainder is cancelled, not chased.
+    """
+    levels, filled, cost, fee = [], 0.0, 0.0, 0.0
+    money = None if available is None else max(0.0, float(available))
+    for price, qty in asks:
+        if filled >= requested - 1e-12:
+            break
+        if not passes(price):
+            break  # asks rise; nothing later can pass a price bar
+        take = min(float(qty), requested - filled)
+        if money is not None:
+            each = price + 0.07 * price * (1 - price)
+            take = min(take, money / each if each else 0.0)
+            while take > 1e-9 and take * price + taker_fee(take, price) > money + 1e-9:
+                take = max(0.0, take - 0.0001)
+        if take <= 1e-9:
+            continue
+        level_fee = taker_fee(take, price)
+        levels.append({"price": price, "contracts": round(take, 6),
+                       "fee": level_fee})
+        filled += take; cost += take * price; fee += level_fee
+        if money is not None:
+            money -= take * price + level_fee
+    return {"filled": round(filled, 6), "levels": levels,
+            "avg_price": round(cost / filled, 6) if filled else None,
+            "worst_price": levels[-1]["price"] if levels else None,
+            "fee": round(fee, 6)}
+
+
 def realized_vol(snapshots, minimum_returns=10):
     """Measured from recorded snapshots only; gaps over 5 minutes
     are dropped, never bridged."""
@@ -470,6 +557,8 @@ class PollResult:
     graded: int = 0
     errors: list = field(default_factory=list)
     paper: dict = None
+    orderbook: dict = None
+    executions: list = field(default_factory=list)
 
     @property
     def ok(self):
@@ -578,11 +667,28 @@ class TradingHive:
                 "SELECT COUNT(*) c FROM kalshi_snapshots "
                 "WHERE source='historical'"),
             "paper": one("SELECT COUNT(*) c FROM kalshi_paper"),
+            "orderbooks": one("SELECT COUNT(*) c FROM kalshi_orderbooks"),
         }
 
     def paper_trades(self):
         return self.farm.q("SELECT * FROM kalshi_paper WHERE book=? "
                            "ORDER BY entry_ts DESC, id DESC", (BOOK,))
+
+    def paper_orders(self, state=None):
+        q, args = "SELECT * FROM kalshi_paper_orders WHERE book=?", [BOOK]
+        if state:
+            q += " AND state=?"; args.append(state)
+        return self.farm.q(q + " ORDER BY decision_ts, id", args)
+
+    def orderbooks(self, ticker=None):
+        rows = self.farm.q(
+            "SELECT * FROM kalshi_orderbooks"
+            + (" WHERE ticker=?" if ticker else "")
+            + " ORDER BY receipt_ts, id", [ticker] if ticker else [])
+        for r in rows:
+            r["yes"] = json.loads(r["yes_bids_json"] or "[]")
+            r["no"] = json.loads(r["no_bids_json"] or "[]")
+        return rows
 
     def audit(self, kind, reason, payload=None, ts=None, book=BOOK):
         ts = time.time() if ts is None else ts
@@ -664,6 +770,123 @@ class TradingHive:
                 "fees": round(sum((t["entry_fee"] or 0) + (t["exit_fee"] or 0)
                                   for t in trades), 6)}
 
+    # -- real book, fake order ---------------------------------------------
+    def _record_orderbook(self, ticker):
+        data = self.client.orderbook(ticker)
+        receipt = time.time()  # when it arrived, not when the poll began
+        book = parse_orderbook(data)
+        book_id = self.farm.ex(
+            "INSERT INTO kalshi_orderbooks(ticker,receipt_ts,depth,"
+            "yes_bids_json,no_bids_json) VALUES(?,?,?,?,?)",
+            (ticker, receipt, ORDERBOOK_DEPTH,
+             json.dumps(book["yes"], separators=(",", ":")),
+             json.dumps(book["no"], separators=(",", ":"))))
+        return {"id": book_id, "ticker": ticker, "receipt_ts": receipt,
+                "depth": ORDERBOOK_DEPTH, **book}
+
+    def _finish_order(self, order, state, reason, ts, book=None,
+                      fill=None, trade_id=None):
+        fill = fill or {"filled": 0.0, "levels": [], "avg_price": None,
+                        "worst_price": None, "fee": 0.0}
+        self.farm.ex(
+            "UPDATE kalshi_paper_orders SET state=?,execution_ts=?,"
+            "orderbook_id=?,filled=?,avg_price=?,worst_price=?,fee=?,"
+            "levels_json=?,outcome_reason=?,trade_id=? WHERE id=?",
+            (state, ts, book["id"] if book else None, fill["filled"],
+             fill["avg_price"], fill["worst_price"], fill["fee"],
+             json.dumps(fill["levels"]), reason, trade_id, order["id"]))
+        self.audit("paper_fill" if fill["filled"] else "paper_no_fill",
+                   reason, {"order": order["id"], "trade": trade_id,
+                            "filled": fill["filled"],
+                            "levels": fill["levels"]}, ts=ts)
+        self._transcript(reason)
+        return {"ok": bool(fill["filled"]), "reason": reason,
+                "order_id": order["id"], "trade_id": trade_id,
+                "filled": fill["filled"], "state": state}
+
+    def _execute_order(self, order, book, now):
+        window = self.window(order["ticker"]) or {}
+        ts = book["receipt_ts"] if book else now
+        if self.farm.get_setting("trading_stopped") == "1":
+            return self._finish_order(
+                order, "no_fill", "Paper order not filled: new paper "
+                "trades are stopped by you. Remainder cancelled.", ts, book)
+        if not window.get("close_ts") or window["close_ts"] <= ts:
+            return self._finish_order(
+                order, "no_fill", "Paper order not filled: the window "
+                "was closed at the next check. Remainder cancelled.", ts, book)
+        if book is None:
+            return self._finish_order(
+                order, "no_fill", "Paper order not filled: no order "
+                "book arrived at the next check. Remainder cancelled.", ts)
+        if now - book["receipt_ts"] > BOOK_STALE_SECONDS:
+            return self._finish_order(
+                order, "no_fill", "Paper order not filled: the order "
+                "book was stale. Remainder cancelled.", ts, book)
+        s = self.settings()
+        day = datetime.fromtimestamp(ts).date()
+        today = sum(t["pnl"] or 0 for t in self.paper_trades()
+                    if t["state"] != "open" and t["exit_ts"]
+                    and datetime.fromtimestamp(t["exit_ts"]).date() == day)
+        if s["daily_loss"] is not None and today <= -s["daily_loss"]:
+            return self._finish_order(
+                order, "no_fill", "Paper order not filled: the daily "
+                "paper loss limit was hit. Remainder cancelled.", ts, book)
+        requested = float(order["requested"])
+        if order["min_edge"] is not None and order["model_prob"] is not None:
+            # The rule's own bar, judged at each real level. No chasing
+            # past a price that no longer clears it after fees.
+            passes = lambda p: (order["model_prob"] - p
+                                - taker_fee(requested, p) / requested
+                                >= order["min_edge"] - 1e-12)
+        else:
+            # Your button: the asking price you saw is the limit.
+            passes = lambda p: p <= order["decision_ask"] + 1e-12
+        asks = book_asks(book, order["side"])
+        fill = walk_book(asks, requested, passes,
+                         self.balance()["available"])
+        if not fill["filled"]:
+            why = ("the book had no %s contracts" % order["side"].title()
+                   if not asks else
+                   "no contracts were left at a price that still passed")
+            return self._finish_order(
+                order, "no_fill", "Paper order not filled: %s at the "
+                "next check. Remainder cancelled." % why, ts, book, fill)
+        trade_id = self.farm.ex(
+            "INSERT INTO kalshi_paper(book,ticker,side,contracts,entry_ts,"
+            "entry_price,entry_fee,model_prob,edge,reason,state) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,'open')",
+            (BOOK, order["ticker"], order["side"], fill["filled"], ts,
+             fill["avg_price"], fill["fee"], order["model_prob"],
+             order["edge"], order["reason"]))
+        partial = fill["filled"] < requested - 1e-9
+        text = ("Paper %s %s: %g of %g contracts at %.2f cents average "
+                "(worst %.2f), fee $%.4f, from the real order book at "
+                "the next check.%s Local row only; no real order exists."
+                % (order["side"].title(),
+                   "partly filled" if partial else "filled",
+                   fill["filled"], requested, fill["avg_price"] * 100,
+                   fill["worst_price"] * 100, fill["fee"],
+                   " The rest was not there at a price that still "
+                   "passed, so it was cancelled." if partial else ""))
+        return self._finish_order(
+            order, "partial" if partial else "filled", text, ts, book,
+            fill, trade_id)
+
+    def _execute_pending(self, book, now, ticker=None):
+        out = []
+        for order in self.paper_orders(state="pending"):
+            if book and order["ticker"] == book["ticker"]:
+                if order["decision_ts"] < book["receipt_ts"]:
+                    out.append(self._execute_order(order, book, now))
+            elif ticker and order["ticker"] == ticker:
+                out.append(self._execute_order(order, None, now))
+            else:
+                w = self.window(order["ticker"]) or {}
+                if w.get("close_ts") and w["close_ts"] <= now:
+                    out.append(self._execute_order(order, None, now))
+        return out
+
     # -- Eyes --------------------------------------------------------------
     def poll_once(self, now=None, refresh_settled=True):
         now = time.time() if now is None else now
@@ -705,8 +928,22 @@ class TradingHive:
                 % (",".join(cols), ",".join("?" * len(cols))),
                 [snap[c] for c in cols])
             result.snapshot = snap
+            try:
+                result.orderbook = self._record_orderbook(row["ticker"])
+            except Exception as e:
+                result.errors.append("Order book: %s: %s"
+                                     % (type(e).__name__, e))
+            # Orders decided before this check meet this fresh book,
+            # before any new decision below. That is the whole point:
+            # no instant fill at the price that made the decision.
+            at = max(now, result.orderbook["receipt_ts"]) \
+                if result.orderbook else now
+            result.executions = self._execute_pending(
+                result.orderbook, at, ticker=row["ticker"])
         elif not result.errors:
             result.errors.append("Market feed returned no open 15-minute window")
+        if not market:
+            result.executions = self._execute_pending(None, now)
         if refresh_settled:
             try:
                 rows = self.client.markets("settled", limit=12).get("markets") or []
@@ -720,9 +957,8 @@ class TradingHive:
         # The edge rule, only if it was switched on and a setup is
         # picked. It waits for the setup's own entry timing, the same
         # minutes-left the backtest judged, then decides once per
-        # window on the first poll at or after that moment. Live
-        # entry is at that poll's ask; the backtest is stricter and
-        # fills a full minute later, and the app says so.
+        # window on the first poll at or after that moment. The
+        # fake order then waits for the next check's real order book.
         timing = self.settings()["entry_minutes_left"]
         left = result.snapshot.get("seconds_left") if result.snapshot else None
         if (result.snapshot and timing is not None and left is not None
@@ -1057,8 +1293,10 @@ class TradingHive:
         """One judgment per window, from the decision minute only.
 
         The price, the BTC close and the volatility are all at or
-        before the decision snapshot. The next snapshot is carried
-        along untouched for the fill; it never informs the decision.
+        before the decision snapshot. Only the exact decision+60s
+        snapshot, before close, is carried along for the price
+        screen; it never informs the decision. Past order books do
+        not exist here, so this is not fill proof.
         """
         out = []
         minutes = int(cfg["entry_minutes_left"])
@@ -1086,8 +1324,9 @@ class TradingHive:
                             "edge": edge}
             if best is None:
                 continue
+            nxt = next((x for x in snaps if x["ts"] == at + 60), None)
             out.append({"window": w, "decision": snap,
-                        "next": snaps[i + 1] if i + 1 < len(snaps) else None,
+                        "next": nxt if nxt and at + 60 < w["close_ts"] else None,
                         "prob_up": prob, "vol": vol, "vol_steps": n, **best})
         return out
 
@@ -1095,11 +1334,13 @@ class TradingHive:
     def _simulate(decisions, cfg):
         """Paper money through judged windows, in time order.
 
-        Edge below the bar means sit in cash. A taken trade fills at
-        the next snapshot's ask, a full minute after deciding, pays
-        the published taker fee, settles against the real result, and
-        obeys the same daily loss limit, available money and vault
-        sweep as live paper. Cash is the benchmark: it makes $0.
+        Edge below the bar means sit in cash. A taken trade is priced
+        only at the exact decision+60s ask before close, otherwise
+        it counts no-fill; it pays the published taker fee, settles
+        against the real result, and obeys the same daily loss
+        limit, available money and vault sweep as live paper. This
+        is a price screen, not fill proof: no past depth is invented.
+        Cash is the benchmark: it makes $0.
         """
         trades, skipped = [], {"below_edge": 0, "no_fill": 0,
                                "daily_loss": 0, "not_enough_money": 0}
@@ -1117,6 +1358,9 @@ class TradingHive:
                 skipped["daily_loss"] += 1
                 continue
             fill = d["next"]
+            if fill and (fill["ts"] != d["decision"]["ts"] + 60
+                         or fill["ts"] >= w["close_ts"]):
+                fill = None
             ask = fill.get("yes_ask" if d["side"] == "yes" else "no_ask") \
                 if fill else None
             if ask is None or not 0 < ask < 1:
@@ -1350,7 +1594,9 @@ class TradingHive:
             return False, "There is no live %s price." % side.title()
         if not contracts or contracts <= 0:
             return False, "Contracts must be a number you typed, above zero."
-        if any(t["ticker"] == window["ticker"] for t in self.paper_trades()):
+        if (any(t["ticker"] == window["ticker"] for t in self.paper_trades())
+                or any(o["ticker"] == window["ticker"]
+                       for o in self.paper_orders(state="pending"))):
             return False, "This window already has a paper entry. One per window."
         if min_edge is not None and (edge is None or edge < min_edge):
             return False, ("Edge after fees is %s, below your %s. No intent."
@@ -1404,19 +1650,23 @@ class TradingHive:
                                       now, edge=edge, min_edge=min_edge)
         if not ok:
             return self._refuse("Risk drone refused: " + verdict, ts=now)
-        fee = verdict
-        trade_id = self.farm.ex(
-            "INSERT INTO kalshi_paper(book,ticker,side,contracts,entry_ts,"
-            "entry_price,entry_fee,model_prob,edge,reason,state) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,'open')",
-            (BOOK, window["ticker"], side, s["contracts"], snapshot["ts"],
-             ask, fee, shown, edge, reason))
-        text = ("Paper %s entered: %s contracts at %.1f cents, fee $%.4f, "
-                "window %s. Local row only; no real order exists."
-                % (side.title(), s["contracts"], ask * 100, fee, window["ticker"]))
-        self.audit("paper_entry", text, {"trade": trade_id}, ts=now)
+        order_id = self.farm.ex(
+            "INSERT INTO kalshi_paper_orders(book,ticker,side,requested,"
+            "decision_ts,decision_ask,model_prob,edge,min_edge,reason,"
+            "state) VALUES(?,?,?,?,?,?,?,?,?,?,'pending')",
+            (BOOK, window["ticker"], side, s["contracts"], now, ask,
+             shown, edge, min_edge, reason))
+        text = ("Paper %s queued: %g contracts decided at %.1f cents, "
+                "window %s. It meets the real order book at the next "
+                "live check, so it may fill partly or not at all; "
+                "recording must be on for that check. Local row only; "
+                "no real order exists."
+                % (side.title(), s["contracts"], ask * 100,
+                   window["ticker"]))
+        self.audit("paper_entry", text, {"order": order_id}, ts=now)
         self._transcript(text)
-        return {"ok": True, "reason": text, "trade_id": trade_id}
+        return {"ok": True, "reason": text, "order_id": order_id,
+                "pending": True}
 
     def run_edge_rule(self, now=None):
         now = time.time() if now is None else now

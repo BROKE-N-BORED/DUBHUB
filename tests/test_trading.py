@@ -30,6 +30,13 @@ class FakeKalshi:
         self.live = market("KXBTC15M-LIVE", now + 600)
         self.settled = [market("KXBTC15M-%03d" % i, now - 900 * (i + 1),
                                "yes" if i % 2 else "no") for i in range(40)]
+        # Yes ask 40c from the No bid, No ask 61c from the Yes bid.
+        self.book = {"orderbook_fp": {
+            "yes_dollars": [["0.3900", "1000"]],
+            "no_dollars": [["0.6000", "1000"]]}}
+
+    def orderbook(self, ticker, depth=50):
+        return self.book
 
     def open_market(self, now=None):
         return self.live
@@ -104,6 +111,8 @@ class TestTradingHive(TradingCase):
         self.assertEqual(poll.standin, 65000)
         entered = self.t.run_edge_rule(now=self.now)
         self.assertTrue(entered["ok"], entered)
+        self.assertEqual(self.t.paper_trades(), [])  # no instant fill
+        self.t.poll_once(now=self.now + 20)  # next check, real book
         trade = self.t.paper_trades()[0]
         self.assertEqual((trade["book"], trade["side"], trade["state"]),
                          ("kalshi-15m-paper", "yes", "open"))
@@ -144,6 +153,7 @@ class TestTradingHive(TradingCase):
         self.numbers()
         self.t.poll_once(now=self.now)
         self.assertTrue(self.t.enter_paper("yes", now=self.now)["ok"])
+        self.t.poll_once(now=self.now + 20)
         self.farm.record_income("templates", 25, "real sale Joshua recorded")
         self.farm.upsert_money("templates", "Template Pack", "ready to sell")
         # Real production income never funds or changes the paper book.

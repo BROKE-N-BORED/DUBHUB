@@ -44,20 +44,26 @@ trading screens are numbered steps.
    numbers myself is there for anyone who wants it, with each number
    explained where it sits.
 3. **Test It** - the setup replayed over real history. It decides
-   from one minute's prices only, fills a full minute later at the
-   next real ask, pays the published taker fee, obeys the daily loss
-   limit and available money, and settles against what really
-   happened. No peeking at the future. Sitting in cash makes $0.
+   from one minute's prices only, is priced at the exact next
+   minute's ask before close (missing minute means no trade), pays
+   the published taker fee, obeys the daily loss limit and available
+   money, and settles against what really happened. History is a
+   price screen, not fill proof, because past order books are not
+   available. No peeking at the future. Sitting in cash makes $0.
    Compare shows 20 timing and edge-bar rows, each cut into an
    earlier and a later half, because picking the best row after
    seeing all of them flatters it.
 
-Then Live records public prices every 20 seconds, and Paper grades
-fake-money entries against the real settlement. The edge rule is off
-until you switch it on; it waits for your setup's entry timing and
-decides on the first live poll at or after that minute. The backtest
-is stricter, because it fills a full minute after deciding, and its
-BTC price is the historical stand-in rather than three live feeds.
+Then Live records public prices and the real order book (best 50 bid
+levels a side, with quantities and the time it arrived) every 20
+seconds. A fake order, yours or the rule's, never fills instantly:
+at the next live check it takes only contracts really in that book
+at prices that still pass, so it may fill partly or not at all, and
+the rest is cancelled. Average and worst price, levels and fees are
+recorded, and Paper grades the actual filled size against the real
+settlement. The edge rule is off until you switch it on; it waits
+for your setup's entry timing and decides on the first live poll at
+or after that minute.
 The Risk drone can refuse stale data, feed disagreement, limits or
 cost, and says why. The paper book is separate from production money
 and is never added to real income.

@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.4.1
+- Kalshi fake fills meet the real book. Every live check records the current public order book (best 50 bid levels a side, real quantities, actual receipt time). A paper order decided now waits for the next check, takes only contracts really there at prices that still pass the rule (or, for your button, the asking price you saw), may fill partly or not at all, and cancels the rest. Levels, average and worst price, per-level fees and the reason are recorded; grading uses the actual filled size. History is plainly a price screen, not fill proof: only the exact decision+60s price before close counts, otherwise no trade, and no past depth is invented. Paper only; no profit promised.
+
 ## 1.4.0
 - Joshua's crypto master specification, working as paper lanes inside the Trading Base. Coins: type your own numbers and pick hold-for-profit or cut-losses (nothing pre-picked), scan 10 real coins on public prices with a market-state supervisor (range, uptrend, downtrend, unclear; cash is valid), start limited campaigns with their own money, goal, drawdown, time and invalidation, a fee-aware cycle grid or trend pullback, buy-back only below the actual sale after a fresh scan, and an untouched vault. Test 30 Days replays the same engine over real hourly history with no lookahead and fees counted. Arbitrage is separate fake money: both real order books walked for depth, both fees plus your margin, detection only. Formulas are the specification's own tested reference. Spot only, no account, no key, no order code; the four validation gates are shown and live stays disabled with its reason. A provider that asks us to slow down is stopped at once. No profit promised.
 
