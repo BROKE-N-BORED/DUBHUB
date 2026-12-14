@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-farm"
-version = "1.2.0"
+version = "1.4.0"
 description = "Local coordinator chat with bases, drones and real file work."
 requires-python = ">=3.10"
 # Core, never optional: a GUI app without its toolkit dies silently.

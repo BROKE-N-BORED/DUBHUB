@@ -15,23 +15,52 @@ real deliverables, build pages and documents, organize assets, and
 check what they made. Every task ends with files on disk and a plain
 report, not just chat text.
 
+## Start Here
+
+The app opens on Start Here. It states the actual question - will
+Bitcoin finish at or above a target price, with Yes or No paying $1 -
+then one next step that says how to do it and what it gets you, and
+one line of real state. Nothing is picked for you.
+
 ## Trading Base (paper only)
 
-The hive now has an Eyes Base, a Trading Base and a Memory Base.
-Eyes record public 15-minute BTC windows and three public BTC feeds,
-with no account and no key. Download Settled History gets every
-settled window the public feed pages out; those have targets and
-results, and no snapshots are invented for them. The live window,
-price line, torus and spiral all come from the real record.
+The hive has an Eyes Base, a Trading Base and a Memory Base, and the
+trading screens are numbered steps.
 
-Paper entries use numbers Joshua types: paper starting money,
-contracts, smallest edge after fees, daily paper loss limit and the
-percent of each win swept to the untouched vault. Nothing is filled
-in. The strategy drone only proposes, the Risk drone can refuse stale
-data, feed disagreement, limits or cost, and the Grader settles every
-paper trade against what really happened with the published taker fee
-counted. The Kalshi paper book is separate from production money and
-is never added to real income.
+1. **Get History** - press 1, 3, 7 or 14 days, or type a number of
+   days. You get real settled 15-minute BTC windows with the actual
+   Yes and No prices inside each window, one a minute, lined up with
+   Coinbase BTC 1-minute closes. Requests are batched and paced
+   under two a second. If the public feed asks us to slow down, the
+   app waits and carries on by itself. If a download stops, press
+   the same button again: saved windows are skipped, never
+   downloaded twice. No account and no key. The BTC price in history
+   is one feed's close, a stand-in; live recording uses three feeds,
+   and settlement is the official 60-second average.
+2. **Pick Setup** - named paper setups in one click. Each card shows
+   what it does, its numbers, and evidence tested on the history on
+   this computer, fees counted, including its later half. Weak or
+   losing evidence says so. Nothing is pre-picked. Change the
+   numbers myself is there for anyone who wants it, with each number
+   explained where it sits.
+3. **Test It** - the setup replayed over real history. It decides
+   from one minute's prices only, fills a full minute later at the
+   next real ask, pays the published taker fee, obeys the daily loss
+   limit and available money, and settles against what really
+   happened. No peeking at the future. Sitting in cash makes $0.
+   Compare shows 20 timing and edge-bar rows, each cut into an
+   earlier and a later half, because picking the best row after
+   seeing all of them flatters it.
+
+Then Live records public prices every 20 seconds, and Paper grades
+fake-money entries against the real settlement. The edge rule is off
+until you switch it on; it waits for your setup's entry timing and
+decides on the first live poll at or after that minute. The backtest
+is stricter, because it fills a full minute after deciding, and its
+BTC price is the historical stand-in rather than three live feeds.
+The Risk drone can refuse stale data, feed disagreement, limits or
+cost, and says why. The paper book is separate from production money
+and is never added to real income.
 
 Memory is files in the app data folder. Dream Now runs an offline
 deterministic review of the graded record and proposes one memory
@@ -39,15 +68,42 @@ note in Approvals. It changes no rule, limit or setting by itself,
 and it does not train model weights. A picked local model may only
 summarize the computed facts.
 
-There are no live orders, API keys or accounts in this build, and no
-code path that places a real order. Spot scanner, campaigns and
-arbitrage are later slices. No profit is promised; a short paper
-sample is evidence, not an edge. Fees, spread movement, outages and
-the 60-second settlement average are real.
+**Coins** is the crypto spot lane from Joshua's master specification.
+Type your own fake money, campaign money, goal, drawdown, days, vault
+percent, fee, slippage, safety margin and widest grid spacing, then
+pick hold-for-profit or cut-losses; nothing is pre-picked, because no
+bot can promise both always profit and stop on a loss. Scan Coins
+judges 10 liquid coins on public Coinbase prices: volume, spread,
+volatility, measured mean reversion, and whether a typical move clears
+both fees, spread, slippage and margin. A supervisor names each market
+RANGE, UPTREND, DOWNTREND or UNCLEAR from filtered probabilities and
+plain trend checks; down or unclear stays in cash. Click a passing coin
+to start a limited paper campaign with its own money and limits: an
+equal-lot fee-aware grid in a range, or a pullback with partial profit
+and a ratchet-only ATR trail in an uptrend. Buy-back needs a fee-aware
+price below the actual sale after a fresh scan, part of each win is
+swept to an untouched vault, and Update Paper Campaigns marks them
+against live public prices. Test 30 Days replays the same engine over
+real hourly history, deciding only on closed candles, fees counted,
+coins still held reported as held. Hourly candles cannot show the real
+spread or the order inside an hour.
 
-In the main chat you can say: start recording, what is the hive
-doing, paper trade the 15-minute windows, why did we lose that
-window, dream on the record, stop new trades, or sit in cash.
+**Arbitrage** keeps separate fake money and records. Check Both Books
+walks the real Coinbase and Kraken order books for depth and counts
+both fees plus your margin; it detects and grades only, and places no
+legs. The Kalshi, coin, arbitrage and production books never mix, and
+every decision lands in one hash-chained audit. The four validation
+gates are shown on Coins; live is disabled with its reason.
+
+There are no live orders, API keys or accounts in this build, and no
+code path that places a real order. Spot only, no margin, no raw market
+orders, no martingale. No profit is promised; paper results are
+evidence, not proof.
+
+In the main chat you can say: download 3 days of settled history,
+backtest, start recording, what is the hive doing, paper trade the
+15-minute windows, why did we lose that window, dream on the record,
+stop new trades, sit in cash, scan coins, or check arbitrage.
 
 ## The money pipelines
 
@@ -90,13 +146,14 @@ still breaks work up and the file work still runs.
 ## Install
 
 Double-click **Install Agent Farm**. No terminal. Then open Agent Farm
-from the app menu or the desktop icon.
+from the app menu or the desktop icon. It opens on Start Here.
 
 ## Use
 
-1. Press **Pick Work Folder** and choose the real folder.
-2. Type what you want in the main chat, for example "get my templates
-   ready to sell", or press one of the buttons.
+1. Open **Start Here** and press the next-step button, or choose real
+   file work there.
+2. For file work, press **Pick Work Folder**, then a job button or type
+   the job, for example "get my templates ready to sell".
 3. Press **Send the Swarm**. The Creep Board shows what is running,
    queued, done and failed. Tasks can be stopped and retried.
 4. Finished files land in the output folder. State is kept in SQLite

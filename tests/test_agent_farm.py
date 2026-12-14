@@ -183,7 +183,7 @@ class TestWindow(unittest.TestCase):
             self.assertGreater(main.child(0).childCount(), 1)  # drones/chats
             tabs = w.findChild(QTabWidget)
             self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
-                             ["Main Chat", "Trading Base", "Creep Board", "Money Board",
+                             ["Start Here", "Main Chat", "Trading Base", "Creep Board", "Money Board",
                               "Approvals", "Search", "Settings"])
             for b in w.findChildren(QPushButton):
                 self.assertNotIn("&", b.text())

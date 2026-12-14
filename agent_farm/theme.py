@@ -37,7 +37,7 @@ QTabBar::tab {
   background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
     stop:0 rgba(190,240,224,46), stop:0.45 rgba(38,66,62,120),
     stop:1 rgba(10,24,24,150));
-  color:#c4d6c2; padding:7px 17px; margin:0 5px 7px 0;
+  color:#c4d6c2; padding:7px 12px; margin:0 4px 7px 0;
   border:1px solid rgba(170,240,220,78); border-radius:11px; }
 QTabBar::tab:hover { color:#ffffff; border-color:rgba(170,240,220,150); }
 QTabBar::tab:selected {
@@ -123,6 +123,37 @@ QScrollBar::add-line, QScrollBar::sub-line { height:0; width:0; }
 QScrollBar::add-page, QScrollBar::sub-page { background:transparent; }
 QToolTip { background:#0c1a17; color:#eef4e7;
   border:1px solid rgba(150,240,214,110); }
+QFrame#card {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(190,245,228,38), stop:0.5 rgba(16,42,42,150),
+    stop:1 rgba(5,16,18,185));
+  border:1px solid rgba(150,240,218,82); border-radius:14px; }
+QFrame#next {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(255,227,163,62), stop:0.5 rgba(52,52,30,165),
+    stop:1 rgba(10,24,20,195));
+  border:1px solid rgba(255,207,125,165); border-radius:14px; }
+QLabel#cardTitle { font-size:15px; font-weight:bold; color:#f2f7e9; }
+QLabel#guide { color:#d8e8d2; }
+QLabel#evidence { color:#a9e8cf; }
+QScrollArea { background:transparent; border:0; }
+QScrollArea > QWidget > QWidget { background:transparent; }
+QProgressBar { background:rgba(4,14,15,190); color:#eef4e7;
+  border:1px solid rgba(150,240,218,90); border-radius:9px;
+  text-align:center; min-height:20px; }
+QProgressBar::chunk {
+  background:qlineargradient(x1:0,y1:0,x2:1,y2:0,
+    stop:0 #1b7a6a, stop:0.7 #63dcc2, stop:1 #ffcf7d);
+  border-radius:8px; }
+QCheckBox { spacing:8px; }
+QCheckBox::indicator { width:17px; height:17px; border-radius:5px;
+  background:rgba(4,14,15,210);
+  border:1px solid rgba(170,250,228,170); }
+QCheckBox::indicator:checked { background:#2fae93;
+  border:1px solid #a9f2dc; }
+QPushButton#send:disabled {
+  background:rgba(20,42,42,170); color:rgba(220,235,220,120);
+  border:1px solid rgba(170,240,220,45); }
 """
 
 _backdrop_cache = {}

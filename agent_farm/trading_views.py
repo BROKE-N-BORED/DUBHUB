@@ -42,8 +42,8 @@ class PriceChart(QWidget):
         if len(self.rows) < 2:
             p.setPen(MUTED)
             p.drawText(self.rect(), Qt.AlignCenter,
-                       "No price line yet. Press Start Recording and your "
-                       "own snapshots will draw it.")
+                       "No price line yet. Press Start Recording above "
+                       "and live snapshots draw it within a minute.")
             return
         vals = [r["standin"] for r in self.rows]
         if self.target:
@@ -130,8 +130,8 @@ class DotView(QWidget):
             else:
                 p.setPen(MUTED)
                 p.drawText(self.rect(), Qt.AlignCenter,
-                           "Nothing to draw yet. Download Settled History "
-                           "fills this in with real windows.")
+                           "Nothing to draw yet. Press Get More History "
+                           "below and real windows fill this in.")
             p.end()
         QPainter(self).drawPixmap(0, 0, self._cache)
 

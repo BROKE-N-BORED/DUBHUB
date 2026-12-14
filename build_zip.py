@@ -26,4 +26,4 @@ def build(out):
             assert mode in (0o100755, 0o100644), (i.filename, oct(mode))
     return out
 if __name__ == "__main__":
-    print(build(sys.argv[1] if len(sys.argv) > 1 else HERE / "Agent-Farm-v1.2.0.zip"))
+    print(build(sys.argv[1] if len(sys.argv) > 1 else HERE / "Agent-Farm-v1.4.0.zip"))

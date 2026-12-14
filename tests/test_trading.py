@@ -37,9 +37,11 @@ class FakeKalshi:
     def markets(self, status, limit=100, cursor=""):
         return {"markets": self.settled[:limit] if status == "settled" else []}
 
-    def settled_pages(self):
-        yield self.settled[:20]
-        yield self.settled[20:]
+    def settled_pages(self, max_windows=None, min_close_ts=None):
+        rows = self.settled[:max_windows] if max_windows else self.settled
+        yield rows[:20]
+        if rows[20:]:
+            yield rows[20:]
 
 
 def feed_getter(url):
@@ -75,7 +77,8 @@ class TradingCase(unittest.TestCase):
     def numbers(self):
         self.t.save_settings({"paper_money": "100", "contracts": "10",
                               "min_edge_pct": "0", "daily_loss": "20",
-                              "vault_pct": "25"})
+                              "vault_pct": "25",
+                              "entry_minutes_left": "7"})
 
 
 class TestTradingHive(TradingCase):
@@ -85,7 +88,7 @@ class TestTradingHive(TradingCase):
         self.assertTrue(all(v is None for v in self.t.settings().values()))
         result = self.t.enter_paper("yes", now=self.now)
         self.assertFalse(result["ok"])
-        self.assertIn("Missing numbers you have to type", result["reason"])
+        self.assertIn("pick a named", result["reason"])
         self.assertEqual(self.t.paper_trades(), [])
 
     def test_verified_fee(self):
@@ -170,7 +173,7 @@ class TestTradingHive(TradingCase):
         self.assertEqual(self.farm.get_setting("trading_recording"), "1")
         r = coord.submit("paper trade the 15-minute windows",
                          self.root, self.root / "out")
-        self.assertIn("I will not fill these in", r["summary"])
+        self.assertIn("no manual", r["summary"])
         r = coord.submit("what is the hive doing?", self.root, self.root / "out")
         self.assertIn("separate from production money", r["summary"])
         r = coord.submit("dream on the record", self.root, self.root / "out")

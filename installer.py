@@ -164,8 +164,9 @@ def main():
             os.chmod(path, 0o755)
         except OSError:
             pass
-    say("Agent Farm is installed.\n\nOpen it from the app menu or the "
-        "icon on your desktop.")
+    say("Agent Farm is installed.\n\nOpen it from the app menu or "
+        "your desktop. Start Here explains the 15-minute Bitcoin "
+        "question and shows the first button. Fake money only.")
     return 0
 
 

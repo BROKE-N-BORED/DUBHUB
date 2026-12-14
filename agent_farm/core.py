@@ -26,10 +26,11 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from .spot import SpotLanes
 from .trading import TradingHive
 
 APP_NAME = "Agent Farm"
-VERSION = "1.2.0"
+VERSION = "1.4.0"
 
 TEMPLATE_EXTS = {".als", ".alp", ".adg", ".adv", ".alc", ".wav", ".aif",
                  ".aiff", ".mp3", ".flac", ".mid", ".midi", ".fxp", ".zip"}
@@ -49,7 +50,10 @@ HIVE_BASES = [
      [("15-Minute Edge Drone", "Fair chance against the ask after fees; proposes only"),
       ("Risk Drone", "Can refuse anything: stale data, limits, cost, vault"),
       ("Paper Execution Drone", "Local paper rows, fees and the untouched vault"),
-      ("Grader Drone", "Settles and explains every paper result")]),
+      ("Grader Drone", "Settles and explains every paper result"),
+      ("Coin Scanner Drone", "Public coins, market state, cost stack; cash is valid"),
+      ("Campaign Drone", "Paper grid and pullback campaigns, own money and limits"),
+      ("Arbitrage Drone", "Both books, both fees, separate paper money")]),
     ("Memory Base", "memory",
      "Memory files Joshua can open, and offline Dreaming that only proposes.",
      [("Librarian Drone", "Memory files, hashes and versions"),
@@ -223,6 +227,7 @@ class Farm:
             self.db.commit()
         self.cancel_flag = threading.Event()
         self.trading = TradingHive(self)
+        self.spot = SpotLanes(self)
         self._seed()
 
     # -- storage helpers -------------------------------------------------
@@ -251,11 +256,13 @@ class Farm:
 
     def _ensure_hive_bases(self):
         for name, lane, desc, drones in HIVE_BASES:
-            if self.base_by_lane(lane):
-                continue
-            bid = self.create_base(name, lane, desc)
+            base = self.base_by_lane(lane)
+            bid = base["id"] if base else self.create_base(name, lane, desc)
+            have = {r["name"] for r in self.q(
+                "SELECT name FROM agents WHERE base_id=?", (bid,))}
             for dname, role in drones:
-                self.create_agent(bid, dname, role)
+                if dname not in have:
+                    self.create_agent(bid, dname, role)
 
     def bases_ordered(self):
         return self.q(
@@ -270,11 +277,13 @@ class Farm:
                        " VALUES(NULL,NULL,'Main Chat - Coordinator','main',?)",
                        (now(),))
         self.add_message(main, "coordinator",
-                         "Main base online. Say start recording for the "
-                         "paper trading base, dream on the record, or pick "
-                         "a work folder and tell me the production work. "
-                         "I send the swarm and report exactly what was "
-                         "made, recorded or graded.")
+                         "Main base online. New here? The Start Here tab "
+                         "always shows the one next click. Paper trading "
+                         "starts with real history, then a named setup "
+                         "in one click. Real file work starts by picking "
+                         "a work folder and pressing a job button. I send "
+                         "the swarm and report exactly what was made, "
+                         "recorded or graded.")
         self._ensure_hive_bases()
         for name, lane, desc, drones in SEED_BASES:
             bid = self.create_base(name, lane, desc)
@@ -967,7 +976,9 @@ class Coordinator:
                       "15-minute", "15 minute", "recording", "dream",
                       "hive doing", "why did we lose", "stop new trades",
                       "sit in cash", "resume paper", "torus", "spiral",
-                      "settled history", "edge rule", "trading status")
+                      "settled history", "history", "backtest", "setup",
+                  "edge rule", "trading status", "scan coins", "arbitrage",
+                      "spot", "campaign")
 
     def _trading_task(self, request, lane, hint, title, summary, output=""):
         farm = self.farm
@@ -999,13 +1010,39 @@ class Coordinator:
         t, farm = self.trading, self.farm
         self.on_event("Trading base working")
         try:
+            if "scan coins" in low or "spot scan" in low:
+                r = farm.spot.scan()
+                passed = [x["product"] for x in r["rows"] if x["passed"]]
+                return self._trading_task(
+                    request, "trading", "Coin Scanner", "Coin scan",
+                    "Scanned %d coins on public prices. %s Full reasons "
+                    "are in Trading Base, Coins."
+                    % (len(r["rows"]), ", ".join(passed) + " pass."
+                       if passed else
+                       "Nothing qualifies; cash is a valid position."))
+            if "arbitrage" in low:
+                if "scan" in low or "check" in low:
+                    rows = farm.spot.arbitrage_scan()
+                    return self._trading_task(
+                        request, "trading", "Arbitrage", "Arbitrage check",
+                        "Checked %d coins on both books, both fees and "
+                        "your margin counted: %d clear. Separate fake "
+                        "money, no legs placed."
+                        % (len(rows), sum(x["executable"] for x in rows)))
+                return self._trading_task(request, "trading", "Arbitrage",
+                                          "Spot and arbitrage report",
+                                          farm.spot.status_text())
+            if "spot" in low or "campaign" in low:
+                return self._trading_task(request, "trading", "Campaign",
+                                          "Spot campaign report",
+                                          farm.spot.status_text())
             if "dream" in low:
                 path = t.dreaming(self.client, self.model)
                 return self._trading_task(
                     request, "memory", "Dreaming", "Dreaming report",
                     "Dreaming report written: %s\nIt only proposes one "
                     "memory note, waiting in Approvals. No rule, limit or "
-                    "setting was changed.\n%s" % (path, t.status_text()), path)
+                    "setting was changed." % path, path)
             if "why did we lose" in low:
                 return self._trading_task(request, "memory", "Reporter",
                                           "Explain the last paper loss",
@@ -1029,27 +1066,54 @@ class Coordinator:
                     request, "trading", "Risk", "Resume paper trades",
                     "New paper trades are allowed again. Risk can still "
                     "refuse anything.")
-            if "settled history" in low or "backfill" in low:
-                r = t.backfill()
+            if "history" in low or "backfill" in low:
+                amount = re.search(r"(\d+(?:\.\d+)?)\s*days?", low)
+                if not amount:
+                    return self._trading_task(
+                        request, "eyes", "Recorder", "Get real history",
+                        "Pick how much, so nothing huge runs by surprise: "
+                        "open Trading Base, 1 Get History, and press 1, "
+                        "3, 7 or 14 days, or type here: download 3 days "
+                        "of settled history. You get real in-window "
+                        "prices, batched and paced, and a stopped "
+                        "download resumes.")
+                r = t.download_history(days=float(amount.group(1)))
                 return self._trading_task(
                     request, "eyes", "Recorder", "Download settled history",
-                    "Downloaded %d settled windows in %d pages. Targets "
-                    "and results only; no snapshots were invented.\n%s"
-                    % (r["windows"], r["pages"], t.status_text()))
+                    r["text"])
+            if "backtest" in low or "test my setup" in low:
+                if not t.setup_name() or not t.counts()["historical_windows"]:
+                    return self._trading_task(
+                        request, "trading", "Grader", "Test a setup",
+                        t.status_text())
+                r = t.backtest()
+                farm.set_setting("trading_last_backtest", json.dumps(
+                    {k: r[k] for k in ("windows", "trade_count", "net",
+                                       "fees", "status")}))
+                return self._trading_task(
+                    request, "trading", "Grader", "Backtest",
+                    "%s on %d judged windows: %d trades, $%.2f after "
+                    "$%.2f fees, later half $%.2f. %s. Full graded "
+                    "trades are in Trading Base, 3 Test It."
+                    % (t.setup_name(), r["windows"], r["trade_count"],
+                       r["net"], r["fees"], r["later"]["net"], r["status"]))
             if "paper trade" in low or "edge rule" in low:
                 missing = t.missing(auto=True)
                 if missing:
                     return self._trading_task(
                         request, "trading", "Risk", "Paper trade numbers",
-                        "I will not fill these in for you. Open Trading "
-                        "Base and type: " + ", ".join(missing) + ".")
+                        "Nothing is pre-picked, and there is no manual "
+                        "setup to figure out: open Trading Base, 2 Pick "
+                        "Setup, and pick a named setup with one click. "
+                        "Each card shows its numbers and tested evidence. "
+                        "Missing until then: " + ", ".join(missing)
+                        + ".")
                 poll = t.poll_once()
                 result = t.run_edge_rule()
                 return self._trading_task(
                     request, "trading", "Edge", "15-Minute Edge paper rule",
                     result["reason"] + ("\nFeed problems: "
-                    + "; ".join(poll.errors) if poll.errors else "")
-                    + "\n" + t.status_text())
+                    + "; ".join(poll.errors) if poll.errors else ""))
             if "recording" in low or "record" in low:
                 farm.set_setting("trading_recording", "1")
                 poll = t.poll_once()
@@ -1060,7 +1124,7 @@ class Coordinator:
                 return self._trading_task(
                     request, "eyes", "Recorder", "Record live 15-minute window",
                     head + ("\nFeed problems: " + "; ".join(poll.errors)
-                            if poll.errors else "") + "\n" + t.status_text())
+                            if poll.errors else ""))
             return self._trading_task(request, "memory", "Reporter",
                                       "Trading base report", t.status_text())
         except Exception as e:

@@ -1,6 +1,8 @@
 """The trading base inside the hive. First slice, paper only.
 
-Eyes record public 15-minute BTC windows and three public BTC feeds
+Eyes record public 15-minute BTC windows and three public BTC feeds,
+and download real settled history with 1-minute in-window prices at
+a paced rate, resumable, so a fresh user can test a setup on day one
 (adapted from Joshua's own recorder, self-contained here). A strategy
 drone only proposes, the Risk drone can refuse anything, paper
 execution writes local rows, and the Grader settles them against what
@@ -11,12 +13,15 @@ There is no account, no API key and no code path that places a real
 order. Public read-only data and paper money only. The Kalshi paper
 book never mixes with production or template money.
 """
+import bisect
 import hashlib
 import json
 import math
 import re
 import statistics
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -32,14 +37,47 @@ FEED_URLS = {
 }
 POLL_SECONDS = 20
 BOOK = "kalshi-15m-paper"
+# Public data is paced by the app itself: one request start every
+# 0.55 seconds is under two a second, with backoff if asked to wait.
+REQUEST_INTERVAL = 0.55
+COMPARE_TIMINGS = (12, 10, 7, 5, 3)
+COMPARE_EDGES_PCT = (0, 2, 5, 8)
 
-# Numbers Joshua types. There are no defaults for any of them.
+# Named paper setups. Nothing is pre-picked: these are clear choices
+# with their numbers shown, and the evidence beside them in the app
+# is computed from the history on this computer, never hardcoded.
+SETUPS = [
+    {"name": "Careful Learner",
+     "blurb": "Only trades when the price looks clearly better "
+              "than fair, in small size.",
+     "paper_money": 100, "contracts": 5, "min_edge_pct": 5,
+     "daily_loss": 5, "vault_pct": 50, "entry_minutes_left": 7},
+    {"name": "Balanced Tester",
+     "blurb": "Decides earlier and accepts a smaller advantage, "
+              "so it trades more and pays more fees.",
+     "paper_money": 100, "contracts": 10, "min_edge_pct": 3,
+     "daily_loss": 10, "vault_pct": 25, "entry_minutes_left": 10},
+    {"name": "Picky Late",
+     "blurb": "Waits until 3 minutes left and demands the biggest "
+              "advantage, so it trades rarely while prices move fast.",
+     "paper_money": 100, "contracts": 5, "min_edge_pct": 8,
+     "daily_loss": 5, "vault_pct": 50, "entry_minutes_left": 3},
+    {"name": "Active Small",
+     "blurb": "Decides early and accepts a small advantage, so it "
+              "makes the most trades and pays the most fees.",
+     "paper_money": 100, "contracts": 5, "min_edge_pct": 1.5,
+     "daily_loss": 10, "vault_pct": 25, "entry_minutes_left": 12},
+]
+
+# The paper numbers. Nothing is filled in until a named setup is
+# picked with one click, or the numbers are typed by hand.
 SETTING_FIELDS = {
     "paper_money": "paper starting money in dollars",
     "contracts": "contracts per paper entry",
     "min_edge_pct": "smallest edge after fees, in percent",
     "daily_loss": "daily paper loss limit in dollars",
     "vault_pct": "percent of each paper win swept to the vault",
+    "entry_minutes_left": "minutes left in the window when the rule decides",
 }
 
 SCHEMA = """
@@ -51,7 +89,7 @@ CREATE TABLE IF NOT EXISTS kalshi_snapshots(
  id INTEGER PRIMARY KEY, ticker TEXT, ts REAL, standin REAL,
  coinbase REAL, kraken REAL, bitstamp REAL, feeds_json TEXT,
  yes_bid REAL, yes_ask REAL, no_bid REAL, no_ask REAL, last_price REAL,
- seconds_left REAL);
+ seconds_left REAL, source TEXT DEFAULT 'live');
 CREATE INDEX IF NOT EXISTS kalshi_snap_ticker ON kalshi_snapshots(ticker, ts);
 CREATE INDEX IF NOT EXISTS kalshi_snap_ts ON kalshi_snapshots(ts);
 CREATE TABLE IF NOT EXISTS kalshi_paper(
@@ -89,12 +127,103 @@ def fnum(value):
         return None
 
 
-def http_get_json(url, timeout=12):
+def http_get_json(url, timeout=15):
     req = urllib.request.Request(url, headers={
-        "User-Agent": "Agent-Farm/1.2 (read-only public data)",
+        "User-Agent": "Agent-Farm/1.3 (read-only public data)",
         "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
+
+
+class PublicDataError(Exception):
+    """A public feed problem in plain words, with the fix attached."""
+
+
+class RateLimitedGetter:
+    """Every public market request goes through here.
+
+    Requests are serialized and paced under two a second. A 429
+    (the feed asking us to slow down) waits the time the feed asked
+    for, or backs off 2, 4, 8, 16, 32, then 60 seconds, in plain
+    words, then carries on. If the feed still will not answer, the
+    download stops with everything already saved, and pressing the
+    same button again resumes without re-downloading a window.
+    """
+
+    def __init__(self, getter=http_get_json, min_interval=REQUEST_INTERVAL,
+                 sleeper=time.sleep, clock=time.monotonic, max_retries=8,
+                 on_wait=None):
+        self.getter, self.min_interval = getter, min_interval
+        self.sleeper, self.clock = sleeper, clock
+        self.max_retries, self.on_wait = max_retries, on_wait
+        self._next = 0.0
+        self._lock = threading.Lock()
+        self.stats = {"requests": {}, "waits": 0, "waited_seconds": 0.0,
+                      "rate_limited": 0}
+
+    def _throttle(self):
+        now = self.clock()
+        start = max(now, self._next)
+        if start > now:
+            self.sleeper(start - now)
+        self._next = start + self.min_interval
+
+    def _wait(self, seconds, why):
+        seconds = max(0.0, float(seconds))
+        self.stats["waits"] += 1
+        self.stats["waited_seconds"] += seconds
+        if self.on_wait:
+            self.on_wait("%s Waiting %.0f seconds, then carrying on. "
+                         "Everything downloaded so far is saved."
+                         % (why, seconds))
+        self.sleeper(seconds)
+
+    def __call__(self, url):
+        host = urllib.parse.urlparse(url).netloc
+        with self._lock:
+            attempt = 0
+            while True:
+                self._throttle()
+                self.stats["requests"][host] = \
+                    self.stats["requests"].get(host, 0) + 1
+                try:
+                    return self.getter(url)
+                except urllib.error.HTTPError as e:
+                    if e.code == 429:
+                        self.stats["rate_limited"] += 1
+                    retryable = e.code == 429 or e.code >= 500
+                    if not retryable or attempt >= self.max_retries:
+                        if e.code == 429:
+                            raise PublicDataError(
+                                "The public feed asked us to slow down "
+                                "(429) and is still not answering. "
+                                "Everything downloaded so far is saved. "
+                                "Wait a minute, then press the same "
+                                "button again and it resumes where it "
+                                "left off.") from e
+                        raise
+                    asked = None
+                    if e.headers:
+                        asked = fnum(e.headers.get("Retry-After"))
+                    backoff = min(60, 2 ** (attempt + 1))
+                    self._wait(max(asked or 0, backoff) if e.code == 429
+                               else backoff,
+                               "The public feed asked us to slow down "
+                               "(429)." if e.code == 429 else
+                               "The public feed had a problem (%d)."
+                               % e.code)
+                    attempt += 1
+                except (urllib.error.URLError, TimeoutError, OSError) as e:
+                    if attempt >= self.max_retries:
+                        raise PublicDataError(
+                            "The public feed could not be reached (%s). "
+                            "Check the internet, then press the same "
+                            "button again. Everything downloaded so far "
+                            "is saved and it resumes where it left off."
+                            % e) from e
+                    self._wait(min(60, 2 ** (attempt + 1)),
+                               "The public feed did not answer.")
+                    attempt += 1
 
 
 @dataclass
@@ -148,16 +277,23 @@ def fetch_feeds(getter=http_get_json, now=None):
     return out
 
 
-class KalshiPublic:
-    """Public, read-only endpoints. No credentials exist to pass."""
+class PublicMarkets:
+    """Public, read-only endpoints. No credentials exist to pass.
 
-    def __init__(self, getter=http_get_json):
-        self.getter = getter
+    One paced getter is shared by the settled pages, the candle
+    history and the BTC closes, so the whole app stays under two
+    public market requests a second however it is used.
+    """
 
-    def markets(self, status, limit=100, cursor=""):
+    def __init__(self, getter=None):
+        self.getter = RateLimitedGetter() if getter is None else getter
+
+    def markets(self, status, limit=100, cursor="", min_close_ts=None):
         q = {"series_ticker": SERIES, "status": status, "limit": limit}
         if cursor:
             q["cursor"] = cursor
+        if min_close_ts is not None:
+            q["min_close_ts"] = int(min_close_ts)
         return self.getter(KALSHI_BASE + "/markets?" + urllib.parse.urlencode(q))
 
     def open_market(self, now=None):
@@ -169,17 +305,107 @@ class KalshiPublic:
         # No live window, no snapshot; the next poll picks it up.
         return live[0] if live else None
 
-    def settled_pages(self, limit=1000, pause=0.25, sleeper=time.sleep):
-        cursor = ""
+    def settled_pages(self, limit=200, max_windows=None, min_close_ts=None):
+        """Settled windows, newest first, paced by the shared getter.
+        Only as many pages as the amount asked for needs."""
+        cursor, seen = "", 0
         while True:
-            data = self.markets("settled", limit=limit, cursor=cursor)
+            want = limit if max_windows is None else min(limit, max_windows - seen)
+            if want <= 0:
+                return
+            data = self.markets("settled", limit=want, cursor=cursor,
+                                min_close_ts=min_close_ts)
             rows = data.get("markets") or []
+            older = False
+            if min_close_ts is not None:
+                kept = []
+                for m in rows:
+                    close = parse_iso(m.get("close_time"))
+                    if close is not None and close < min_close_ts:
+                        older = True
+                    else:
+                        kept.append(m)
+                rows = kept
+            if max_windows is not None:
+                rows = rows[:max_windows - seen]
+            seen += len(rows)
             yield rows
             cursor = data.get("cursor") or ""
-            if not cursor or not rows:
+            if older or not cursor or not rows:
                 return
-            sleeper(pause)
+            if max_windows is not None and seen >= max_windows:
+                return
 
+    def candlesticks(self, ticker, open_ts, close_ts):
+        """Real 1-minute in-window prices for one settled window.
+
+        The live endpoint first; old markets move behind a historical
+        cutoff, so an empty or missing live answer falls back to the
+        historical endpoint. Returns (candles, where they came from).
+        """
+        q = urllib.parse.urlencode(
+            {"start_ts": int(open_ts), "end_ts": int(close_ts),
+             "period_interval": 1})
+        paths = ("/series/%s/markets/%s/candlesticks?" % (SERIES, ticker),
+                 "/historical/markets/%s/candlesticks?" % ticker)
+        for i, path in enumerate(paths):
+            try:
+                data = self.getter(KALSHI_BASE + path + q)
+            except urllib.error.HTTPError as e:
+                if e.code == 404 and i == 0:
+                    continue
+                raise
+            candles = (data or {}).get("candlesticks") or []
+            if candles:
+                return candles, "historical" if i else "live"
+        return [], "none"
+
+    def candlesticks_batch(self, windows):
+        """Many windows in one request, the polite way.
+
+        The feed allows 100 tickers but at most 10,000 candle periods
+        a request, counting the whole time span for every ticker, so
+        the caller keeps batches near 20 contiguous 15-minute
+        windows. A week of history is then dozens of requests, not
+        hundreds. Windows missing from the answer fall back to the
+        one-window and historical endpoints.
+        """
+        q = urllib.parse.urlencode({
+            "market_tickers": ",".join(w["ticker"] for w in windows),
+            "start_ts": int(min(w["open_ts"] for w in windows)),
+            "end_ts": int(max(w["close_ts"] for w in windows)),
+            "period_interval": 1})
+        data = self.getter(KALSHI_BASE + "/markets/candlesticks?" + q)
+        return {m.get("market_ticker"): m.get("candlesticks") or []
+                for m in (data or {}).get("markets") or []}
+
+    def coinbase_closes(self, start_ts, end_ts, progress=None):
+        """BTC 1-minute closes, keyed by the minute they close.
+
+        The feed stamps each candle with the minute it starts, so a
+        candle stamped T closed at T+60. That is the close that lines
+        up with a window price stamped at its end. Chunks stay well
+        inside the feed's per-request candle cap.
+        """
+        closes, at = {}, int(start_ts)
+        while at < int(end_ts):
+            chunk_end = min(at + 240 * 60, int(end_ts))
+            q = urllib.parse.urlencode(
+                {"granularity": 60, "start": iso(at), "end": iso(chunk_end)})
+            rows = self.getter(
+                "https://api.exchange.coinbase.com/products/BTC-USD/"
+                "candles?" + q)
+            for row in rows or []:
+                # [start, low, high, open, close, volume]
+                if len(row) >= 5 and fnum(row[4]):
+                    closes[int(row[0]) + 60] = float(row[4])
+            at = chunk_end
+            if progress:
+                progress(len(closes))
+        return closes
+
+
+KalshiPublic = PublicMarkets
 
 def market_row(m, source):
     return {
@@ -257,7 +483,22 @@ class TradingHive:
         self.feed_getter = feed_getter
         with farm.lock:
             farm.db.executescript(SCHEMA)
+            # Farms made before history existed gain the source column:
+            # everything already recorded live stays marked live.
+            cols = [r[1] for r in farm.db.execute(
+                "PRAGMA table_info(kalshi_snapshots)")]
+            if "source" not in cols:
+                farm.db.execute(
+                    "ALTER TABLE kalshi_snapshots ADD COLUMN source "
+                    "TEXT DEFAULT 'live'")
+            farm.db.execute(
+                "UPDATE kalshi_snapshots SET source='live' "
+                "WHERE source IS NULL OR source=''")
+            farm.db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS kalshi_snap_historical "
+                "ON kalshi_snapshots(ticker, ts) WHERE source='historical'")
             farm.db.commit()
+        self._evidence_cache = None
         self.memory = Path(farm.data_dir) / "memory"
         self._ensure_memory()
 
@@ -300,19 +541,24 @@ class TradingHive:
         return self.farm.one("SELECT * FROM kalshi_windows WHERE ticker=?",
                              (ticker,))
 
-    def snapshots(self, ticker=None, since=None, until=None):
+    def snapshots(self, ticker=None, since=None, until=None, source=None):
         q, args = "SELECT * FROM kalshi_snapshots WHERE 1=1", []
         if ticker:
             q += " AND ticker=?"; args.append(ticker)
+        if source:
+            q += " AND source=?"; args.append(source)
         if since is not None:
             q += " AND ts>=?"; args.append(since)
         if until is not None:
             q += " AND ts<=?"; args.append(until)
         return self.farm.q(q + " ORDER BY ts", args)
 
-    def latest_snapshot(self):
+    def latest_snapshot(self, source="live"):
+        # Live by default, on purpose: a downloaded historical price
+        # must never be shown or traded as if it were live.
         return self.farm.one(
-            "SELECT * FROM kalshi_snapshots ORDER BY ts DESC, id DESC LIMIT 1")
+            "SELECT * FROM kalshi_snapshots WHERE source=? "
+            "ORDER BY ts DESC, id DESC LIMIT 1", (source,))
 
     def counts(self):
         one = lambda q: self.farm.one(q)["c"]
@@ -322,7 +568,15 @@ class TradingHive:
                            "WHERE result IN ('yes','no')"),
             "snapshots": one("SELECT COUNT(*) c FROM kalshi_snapshots"),
             "recorded": one("SELECT COUNT(DISTINCT ticker) c "
-                            "FROM kalshi_snapshots"),
+                            "FROM kalshi_snapshots WHERE source='live'"),
+            "live_snapshots": one("SELECT COUNT(*) c FROM kalshi_snapshots "
+                                  "WHERE source='live'"),
+            "historical_windows": one(
+                "SELECT COUNT(DISTINCT ticker) c FROM kalshi_snapshots "
+                "WHERE source='historical'"),
+            "historical_snapshots": one(
+                "SELECT COUNT(*) c FROM kalshi_snapshots "
+                "WHERE source='historical'"),
             "paper": one("SELECT COUNT(*) c FROM kalshi_paper"),
         }
 
@@ -330,19 +584,19 @@ class TradingHive:
         return self.farm.q("SELECT * FROM kalshi_paper WHERE book=? "
                            "ORDER BY entry_ts DESC, id DESC", (BOOK,))
 
-    def audit(self, kind, reason, payload=None, ts=None):
+    def audit(self, kind, reason, payload=None, ts=None, book=BOOK):
         ts = time.time() if ts is None else ts
         prev = self.farm.one("SELECT hash FROM trading_audit "
                              "ORDER BY id DESC LIMIT 1")
         prev_hash = prev["hash"] if prev else ""
         body = json.dumps(payload or {}, sort_keys=True, default=str)
         digest = hashlib.sha256(
-            ("%s|%s|%s|%s|%s" % (prev_hash, ts, kind, reason, body)).encode()
+            ("%s|%s|%s|%s|%s|%s" % (prev_hash, ts, book, kind, reason, body)).encode()
         ).hexdigest()
         return self.farm.ex(
             "INSERT INTO trading_audit(ts,book,kind,reason,payload,"
             "prev_hash,hash) VALUES(?,?,?,?,?,?,?)",
-            (ts, BOOK, kind, reason, body, prev_hash, digest))
+            (ts, book, kind, reason, body, prev_hash, digest))
 
     def audit_rows(self, limit=200):
         return self.farm.q("SELECT * FROM trading_audit ORDER BY id DESC "
@@ -371,6 +625,13 @@ class TradingHive:
                 raise ValueError("Vault percent must be from 0 to 100.")
             if key == "min_edge_pct" and number < 0:
                 raise ValueError("Smallest edge cannot be below zero.")
+            if key == "entry_minutes_left" and (
+                    number != int(number) or not 1 <= number <= 14):
+                raise ValueError(
+                    "Entry timing must be a whole number of minutes "
+                    "left, from 1 to 14, because the saved prices are "
+                    "one a minute. Example: 7 decides with 7 minutes "
+                    "left in the window.")
             self.farm.set_setting("trading_" + key, text)
             saved[key] = number
         if saved:
@@ -383,7 +644,7 @@ class TradingHive:
         s = self.settings()
         needed = ["paper_money", "contracts", "daily_loss", "vault_pct"]
         if auto:
-            needed.append("min_edge_pct")
+            needed += ["min_edge_pct", "entry_minutes_left"]
         return [SETTING_FIELDS[k] for k in needed if s[k] is None]
 
     def balance(self):
@@ -436,6 +697,7 @@ class TradingHive:
                 "no_ask": fnum(market.get("no_ask_dollars")),
                 "last_price": fnum(market.get("last_price_dollars")),
                 "seconds_left": (row["close_ts"] - now) if row["close_ts"] else None,
+                "source": "live",
             }
             cols = list(snap)
             snap["id"] = self.farm.ex(
@@ -455,9 +717,17 @@ class TradingHive:
                 result.errors.append("Settlement check: %s: %s"
                                      % (type(e).__name__, e))
         result.graded = self.grade(now=now)
-        # The edge rule, only if Joshua switched it on and typed every
-        # number. One decision per window, so refusals do not spam.
-        if (result.snapshot and self.farm.get_setting("trading_auto") == "1"
+        # The edge rule, only if it was switched on and a setup is
+        # picked. It waits for the setup's own entry timing, the same
+        # minutes-left the backtest judged, then decides once per
+        # window on the first poll at or after that moment. Live
+        # entry is at that poll's ask; the backtest is stricter and
+        # fills a full minute later, and the app says so.
+        timing = self.settings()["entry_minutes_left"]
+        left = result.snapshot.get("seconds_left") if result.snapshot else None
+        if (result.snapshot and timing is not None and left is not None
+                and 0 < left <= timing * 60
+                and self.farm.get_setting("trading_auto") == "1"
                 and self.farm.get_setting("trading_last_rule_window")
                 != result.market["ticker"]):
             if self.model_view(result.snapshot, result.market).get("prob") is not None:
@@ -466,15 +736,28 @@ class TradingHive:
                 result.paper = self.run_edge_rule(now=now)
         return result
 
-    def backfill(self, progress=None):
+    def backfill(self, progress=None, max_windows=None, since=None):
+        """The settled-windows step of a history download.
+
+        Paced pages, only the amount asked for. On its own this is
+        targets and results; download_history adds the real
+        in-window prices, and that is what every button runs.
+        """
         total = pages = 0
         earliest = latest = None
-        for rows in self.client.settled_pages():
+        tickers = []
+        for rows in self.client.settled_pages(max_windows=max_windows,
+                                              min_close_ts=since):
             pages += 1
             for m in rows:
                 row = market_row(m, "backfilled")
+                if since is not None and (row["close_ts"] or 0) < since:
+                    continue
+                if max_windows is not None and total >= max_windows:
+                    break
                 if self.upsert_window(row, commit=False):
                     total += 1
+                    tickers.append(row["ticker"])
                     c = row["close_ts"]
                     if c:
                         earliest = c if earliest is None else min(earliest, c)
@@ -482,13 +765,230 @@ class TradingHive:
             with self.farm.lock:
                 self.farm.db.commit()
             if progress:
-                progress(total, pages)
-        self.audit("backfill", "Downloaded %d settled windows in %d pages. "
-                   "Targets and results only; no snapshots were invented."
+                progress("Step 1 of 3: %d settled windows found so far. "
+                         "A window is one 15-minute Up or Down market."
+                         % total, None, None)
+        self.audit("backfill", "Downloaded %d settled windows in %d pages."
                    % (total, pages))
         self.grade()
-        return {"windows": total, "pages": pages,
+        return {"windows": total, "pages": pages, "tickers": tickers,
                 "earliest": earliest, "latest": latest}
+
+    def _historical_rows(self, window, candles, btc_closes):
+        """Candle closes become snapshots. Nothing is invented.
+
+        A candle's Yes bid and ask closes are stamped at its end, the
+        No side is their complement (checked live: Yes ask 65c with
+        No bid 35c), and the BTC price is the Coinbase 1-minute close
+        for that same minute. Degenerate 0 or 1 quotes, crossed
+        quotes and minutes with no BTC close are skipped and counted.
+        """
+        rows, skipped = [], {"degenerate": 0, "no_btc": 0}
+        seen = set()
+        for candle in sorted(candles, key=lambda c: c.get("end_period_ts") or 0):
+            ts = fnum(candle.get("end_period_ts"))
+            if ts is None or ts in seen:
+                continue
+            seen.add(ts)
+            if not (window["open_ts"] < ts <= window["close_ts"]):
+                continue
+            yes_bid = fnum((candle.get("yes_bid") or {}).get("close_dollars"))
+            yes_ask = fnum((candle.get("yes_ask") or {}).get("close_dollars"))
+            if (yes_bid is None or yes_ask is None
+                    or not 0 < yes_bid < 1 or not 0 < yes_ask < 1
+                    or yes_bid > yes_ask):
+                skipped["degenerate"] += 1
+                continue
+            btc = btc_closes.get(int(ts))
+            if not btc:
+                skipped["no_btc"] += 1
+                continue
+            last = fnum((candle.get("price") or {}).get("close_dollars"))
+            rows.append({
+                "ticker": window["ticker"], "ts": ts, "standin": btc,
+                "coinbase": btc, "kraken": None, "bitstamp": None,
+                "feeds_json": json.dumps([{
+                    "name": "Coinbase historical", "price": btc,
+                    "source_ts": ts, "fetched_ts": time.time(),
+                    "error": ""}]),
+                "yes_bid": yes_bid, "yes_ask": yes_ask,
+                "no_bid": round(1 - yes_ask, 4),
+                "no_ask": round(1 - yes_bid, 4),
+                "last_price": last if last is not None and 0 < last < 1 else None,
+                "seconds_left": window["close_ts"] - ts,
+                "source": "historical"})
+        return rows, skipped
+
+    def download_history(self, days=None, windows=None, progress=None,
+                         now=None):
+        """History that works on day one, and resumes.
+
+        Settled windows plus their real 1-minute in-window Yes and No
+        prices, lined up with Coinbase BTC 1-minute closes. The BTC
+        price here is a historical stand-in from one feed; live
+        recording uses the median of three feeds, and settlement is
+        the official 60-second average either way.
+
+        A window that already has historical prices is never
+        downloaded again, each window is saved whole before the next
+        is asked for, and a feed problem stops the download with a
+        plain resume message instead of losing the work.
+        """
+        now = time.time() if now is None else now
+        if (days is None) == (windows is None):
+            raise ValueError("Pick one amount: days of history, or a "
+                             "number of windows.")
+        if days is not None and (fnum(days) is None or float(days) <= 0):
+            raise ValueError("Days must be a number above zero. "
+                             "Example: 3 gets about 288 windows.")
+        if windows is not None and (fnum(windows) is None
+                                    or int(windows) <= 0):
+            raise ValueError("Windows must be a whole number above zero.")
+        started = time.monotonic()
+        getter = getattr(self.client, "getter", None)
+        before = json.loads(json.dumps(getter.stats)) \
+            if isinstance(getter, RateLimitedGetter) else None
+        result = {"settled": 0, "pages": 0, "asked_windows": 0,
+                  "already_had": 0, "downloaded_windows": 0,
+                  "snapshots": 0, "empty_windows": 0,
+                  "historical_endpoint": 0, "degenerate": 0, "no_btc": 0,
+                  "error": "", "days": days, "windows_asked": windows}
+
+        def say(text, done=None, total=None):
+            if progress:
+                progress(text, done, total)
+
+        old_on_wait = getattr(getter, "on_wait", None)
+        if isinstance(getter, RateLimitedGetter):
+            getter.on_wait = lambda text: say(text)
+        try:
+            since = now - float(days) * 86400 if days is not None else None
+            settled = self.backfill(
+                progress=say,
+                max_windows=int(windows) if windows is not None else None,
+                since=since)
+            result["settled"], result["pages"] = (settled["windows"],
+                                                  settled["pages"])
+            targets = [self.window(t) for t in settled["tickers"]]
+            targets = [w for w in targets if w and w["result"] in ("yes", "no")
+                       and w["open_ts"] and w["close_ts"]]
+            targets.sort(key=lambda w: w["close_ts"])
+            result["asked_windows"] = len(targets)
+            have = {r["ticker"] for r in self.farm.q(
+                "SELECT DISTINCT ticker FROM kalshi_snapshots "
+                "WHERE source='historical'")}
+            missing = [w for w in targets if w["ticker"] not in have]
+            result["already_had"] = len(targets) - len(missing)
+            if not missing:
+                say("Done. Every one of the %d windows asked for already "
+                    "has its in-window prices, so nothing was downloaded "
+                    "again." % len(targets), 1, 1)
+                return self._finish_download(result, started, before, say)
+            # BTC closes only for the stretches actually missing.
+            say("Step 2 of 3: BTC 1-minute closes for %d windows. "
+                "%d already saved and skipped."
+                % (len(missing), result["already_had"]))
+            btc = {}
+            groups = [[missing[0]]]
+            for w in missing[1:]:
+                if w["open_ts"] - groups[-1][-1]["close_ts"] > 3600:
+                    groups.append([w])
+                else:
+                    groups[-1].append(w)
+            for group in groups:
+                btc.update(self.client.coinbase_closes(
+                    group[0]["open_ts"], group[-1]["close_ts"],
+                    progress=lambda n: say(
+                        "Step 2 of 3: %d BTC 1-minute closes saved in "
+                        "memory for this download." % (len(btc) + n))))
+            cols = ["ticker", "ts", "standin", "coinbase", "kraken",
+                    "bitstamp", "feeds_json", "yes_bid", "yes_ask",
+                    "no_bid", "no_ask", "last_price", "seconds_left",
+                    "source"]
+            # Batches sized to the feed's own period cap, each window
+            # still saved whole before the next batch is asked for.
+            batches, batch = [], []
+            for w in missing:
+                trial = batch + [w]
+                span = (max(x["close_ts"] for x in trial)
+                        - min(x["open_ts"] for x in trial)) / 60.0
+                if batch and (len(trial) > 20 or span * len(trial) > 9000):
+                    batches.append(batch); batch = [w]
+                else:
+                    batch = trial
+            if batch:
+                batches.append(batch)
+            result["batches"] = len(batches)
+            done = 0
+            for batch in batches:
+                fetched = self.client.candlesticks_batch(batch) \
+                    if hasattr(self.client, "candlesticks_batch") else {}
+                for w in batch:
+                    candles, where = fetched.get(w["ticker"]) or [], "batch"
+                    if not candles:
+                        candles, where = self.client.candlesticks(
+                            w["ticker"], w["open_ts"], w["close_ts"])
+                    if where == "historical":
+                        result["historical_endpoint"] += 1
+                    rows, skipped = self._historical_rows(w, candles, btc)
+                    result["degenerate"] += skipped["degenerate"]
+                    result["no_btc"] += skipped["no_btc"]
+                    if rows:
+                        with self.farm.lock:
+                            self.farm.db.executemany(
+                                "INSERT OR IGNORE INTO kalshi_snapshots(%s) "
+                                "VALUES(%s)" % (",".join(cols),
+                                                ",".join("?" * len(cols))),
+                                [[r[c] for c in cols] for r in rows])
+                            self.farm.db.commit()
+                        result["downloaded_windows"] += 1
+                        result["snapshots"] += len(rows)
+                    else:
+                        result["empty_windows"] += 1
+                    done += 1
+                say("Step 3 of 3: in-window prices, %d of %d windows. "
+                    "Batched and paced under two requests a second on "
+                    "purpose; you can leave this running."
+                    % (done, len(missing)), done, len(missing))
+        except Exception as e:
+            # Never die without a resume path: each finished window is
+            # already saved whole, and the same button skips them.
+            result["error"] = str(e) if isinstance(e, PublicDataError) else (
+                "The download stopped (%s: %s). Everything finished is "
+                "saved. Press the same button again and it resumes "
+                "without re-downloading a window."
+                % (type(e).__name__, e))
+        finally:
+            if isinstance(getter, RateLimitedGetter):
+                getter.on_wait = old_on_wait
+        return self._finish_download(result, started, before, say)
+
+    def _finish_download(self, result, started, before, say):
+        result["seconds"] = round(time.monotonic() - started, 1)
+        getter = getattr(self.client, "getter", None)
+        result["requests"], result["rate_limited"] = {}, 0
+        if before is not None and isinstance(getter, RateLimitedGetter):
+            for host, n in getter.stats["requests"].items():
+                if n - before["requests"].get(host, 0):
+                    result["requests"][host] = n - before["requests"].get(host, 0)
+            result["rate_limited"] = (getter.stats["rate_limited"]
+                                      - before["rate_limited"])
+            result["waited_seconds"] = round(
+                getter.stats["waited_seconds"] - before["waited_seconds"], 1)
+        self._evidence_cache = None
+        counts = self.counts()
+        result["historical_windows"] = counts["historical_windows"]
+        result["historical_snapshots"] = counts["historical_snapshots"]
+        text = result["error"] or (
+            "History ready: %d windows now have real 1-minute "
+            "in-window prices (%d prices). Next: pick a setup and see "
+            "how it would have done, fees counted."
+            % (counts["historical_windows"], counts["historical_snapshots"]))
+        result["text"] = text
+        self.audit("history", text, {k: v for k, v in result.items()
+                                     if k != "text"})
+        say(text, 1, 1)
+        return result
 
     def scoreboard(self):
         settled = self.windows(settled_only=True)
@@ -513,6 +1013,281 @@ class TradingHive:
         return {"windows": len(settled), "up": up, "down": len(settled) - up,
                 "up_pct": (100.0 * up / len(settled)) if settled else None,
                 "checked": checked, "agreed": agreed, "missed": missed}
+
+    # -- backtest: real history, fees counted, no lookahead ---------------
+    def _backtest_data(self):
+        windows = [w for w in self.windows(settled_only=True,
+                                           newest_first=False)
+                   if w["close_ts"] and w["target"]]
+        by_ticker, btc = {}, {}
+        for snap in self.snapshots(source="historical"):
+            by_ticker.setdefault(snap["ticker"], []).append(snap)
+            if snap["standin"]:
+                btc[snap["ts"]] = snap["standin"]
+        windows = [w for w in windows if by_ticker.get(w["ticker"])]
+        # Volatility from measured BTC steps only, as prefix sums so a
+        # decision can read the 24 hours up to itself and nothing after
+        # itself. Gaps over 5 minutes are dropped, never bridged.
+        times = sorted(btc)
+        ends, sums, squares = [], [0.0], [0.0]
+        for a, b in zip(times, times[1:]):
+            dt = b - a
+            if 0 < dt <= 300:
+                r = math.log(btc[b] / btc[a]) / math.sqrt(dt)
+                ends.append(b)
+                sums.append(sums[-1] + r)
+                squares.append(squares[-1] + r * r)
+        return {"windows": windows, "snaps": by_ticker, "ends": ends,
+                "sums": sums, "squares": squares}
+
+    @staticmethod
+    def _vol_at(data, ts):
+        """Measured volatility from steps ending at or before ts."""
+        hi = bisect.bisect_right(data["ends"], ts)
+        lo = bisect.bisect_right(data["ends"], ts - 86400)
+        n = hi - lo
+        if n < 10:
+            return None, n
+        total = data["sums"][hi] - data["sums"][lo]
+        square = data["squares"][hi] - data["squares"][lo]
+        var = max(0.0, square / n - (total / n) ** 2)
+        return math.sqrt(var), n
+
+    def _decisions(self, data, cfg):
+        """One judgment per window, from the decision minute only.
+
+        The price, the BTC close and the volatility are all at or
+        before the decision snapshot. The next snapshot is carried
+        along untouched for the fill; it never informs the decision.
+        """
+        out = []
+        minutes = int(cfg["entry_minutes_left"])
+        for w in data["windows"]:
+            snaps = data["snaps"][w["ticker"]]
+            at = w["close_ts"] - minutes * 60
+            i = next((j for j, x in enumerate(snaps) if x["ts"] == at), None)
+            if i is None:
+                continue
+            snap = snaps[i]
+            vol, n = self._vol_at(data, at)
+            prob = fair_probability(snap["standin"], w["target"],
+                                    minutes * 60, vol)
+            if prob is None:
+                continue
+            best = None
+            for side, chance, ask in (("yes", prob, snap.get("yes_ask")),
+                                      ("no", 1 - prob, snap.get("no_ask"))):
+                if ask is None or not 0 < ask < 1:
+                    continue
+                edge = (chance - ask
+                        - taker_fee(cfg["contracts"], ask) / cfg["contracts"])
+                if best is None or edge > best["edge"]:
+                    best = {"side": side, "chance": chance, "ask": ask,
+                            "edge": edge}
+            if best is None:
+                continue
+            out.append({"window": w, "decision": snap,
+                        "next": snaps[i + 1] if i + 1 < len(snaps) else None,
+                        "prob_up": prob, "vol": vol, "vol_steps": n, **best})
+        return out
+
+    @staticmethod
+    def _simulate(decisions, cfg):
+        """Paper money through judged windows, in time order.
+
+        Edge below the bar means sit in cash. A taken trade fills at
+        the next snapshot's ask, a full minute after deciding, pays
+        the published taker fee, settles against the real result, and
+        obeys the same daily loss limit, available money and vault
+        sweep as live paper. Cash is the benchmark: it makes $0.
+        """
+        trades, skipped = [], {"below_edge": 0, "no_fill": 0,
+                               "daily_loss": 0, "not_enough_money": 0}
+        pnl = vault = fees = 0.0
+        peak = equity = float(cfg["paper_money"])
+        drawdown = 0.0
+        by_day = {}
+        for d in decisions:
+            w = d["window"]
+            if d["edge"] < cfg["min_edge_pct"] / 100.0:
+                skipped["below_edge"] += 1
+                continue
+            day = datetime.fromtimestamp(w["close_ts"]).date()
+            if by_day.get(day, 0.0) <= -cfg["daily_loss"]:
+                skipped["daily_loss"] += 1
+                continue
+            fill = d["next"]
+            ask = fill.get("yes_ask" if d["side"] == "yes" else "no_ask") \
+                if fill else None
+            if ask is None or not 0 < ask < 1:
+                skipped["no_fill"] += 1
+                continue
+            fee = taker_fee(cfg["contracts"], ask)
+            if cfg["contracts"] * ask + fee > cfg["paper_money"] + pnl - vault:
+                skipped["not_enough_money"] += 1
+                continue
+            won = w["result"] == d["side"]
+            result = round((cfg["contracts"] if won else 0.0)
+                           - cfg["contracts"] * ask - fee, 6)
+            swept = round(result * cfg["vault_pct"] / 100.0, 6) \
+                if result > 0 else 0.0
+            pnl += result; vault += swept; fees += fee
+            by_day[day] = by_day.get(day, 0.0) + result
+            equity = cfg["paper_money"] + pnl
+            peak = max(peak, equity)
+            drawdown = max(drawdown, peak - equity)
+            trades.append({
+                "ticker": w["ticker"], "close_ts": w["close_ts"],
+                "decision_ts": d["decision"]["ts"], "fill_ts": fill["ts"],
+                "side": d["side"], "chance": d["chance"], "edge": d["edge"],
+                "decision_ask": d["ask"], "fill_price": ask, "fee": fee,
+                "result": w["result"], "won": won, "pnl": result,
+                "vault": swept})
+        wins = sum(1 for t in trades if t["won"])
+        return {"windows": len(decisions), "trades": trades,
+                "trade_count": len(trades), "wins": wins,
+                "win_pct": 100.0 * wins / len(trades) if trades else None,
+                "net": round(pnl, 6), "fees": round(fees, 6),
+                "vault": round(vault, 6),
+                "max_drawdown": round(drawdown, 6), "skipped": skipped}
+
+    def backtest(self, cfg=None, data=None):
+        """A setup against the downloaded history, with the sample cut
+        in time order into an earlier and a later half, each run fresh
+        with the same paper money. A setup that only worked in the
+        half it was picked from says so in its own numbers."""
+        cfg = dict(cfg or self.settings())
+        missing = [SETTING_FIELDS[k] for k in SETTING_FIELDS
+                   if cfg.get(k) is None]
+        if missing:
+            raise ValueError(
+                "No setup to test yet. Pick a named setup with one "
+                "click, or fill in: " + ", ".join(missing) + ".")
+        data = data or self._backtest_data()
+        decisions = self._decisions(data, cfg)
+        half = len(decisions) // 2
+        out = self._simulate(decisions, cfg)
+        out.update({
+            "settings": {k: cfg[k] for k in SETTING_FIELDS},
+            "history_windows": len(data["windows"]),
+            "earlier": self._simulate(decisions[:half], cfg),
+            "later": self._simulate(decisions[half:], cfg),
+            "split_ts": decisions[half]["window"]["close_ts"]
+            if half < len(decisions) else None,
+            "first_close": decisions[0]["window"]["close_ts"]
+            if decisions else None,
+            "last_close": decisions[-1]["window"]["close_ts"]
+            if decisions else None,
+            "cash_net": 0.0})
+        out["status"] = self.evidence_status(out)
+        return out
+
+    @staticmethod
+    def evidence_status(result):
+        n, net = result["trade_count"], result["net"]
+        if not result["windows"]:
+            return "no history yet"
+        if n < 30:
+            return "too few trades to judge"
+        if net <= 0:
+            return "lost after fees; doing nothing made $0"
+        if result["later"]["net"] <= 0:
+            return "unproven: not ahead in the later half"
+        if result["earlier"]["net"] <= 0:
+            return "unproven: not ahead in the earlier half"
+        return "ahead in both halves; evidence, not proof"
+
+    def compare_setups(self, cfg=None, data=None):
+        """The same money and size over a small stated grid: decide
+        with %s minutes left, demand %s percent edge after fees.
+        Picking the best row after seeing all of them flatters it,
+        which is why every row carries its later half too.""" % (
+            ", ".join(str(x) for x in COMPARE_TIMINGS),
+            ", ".join(str(x) for x in COMPARE_EDGES_PCT))
+        base = dict(cfg or self.settings())
+        data = data or self._backtest_data()
+        rows = []
+        for minutes in COMPARE_TIMINGS:
+            for edge in COMPARE_EDGES_PCT:
+                rows.append(self.backtest(
+                    dict(base, entry_minutes_left=minutes,
+                         min_edge_pct=edge), data=data))
+        return rows
+
+    def setup_evidence(self):
+        """Every named setup tested on the history on this computer.
+        Cached against the record, so screens stay cheap on 8 GB."""
+        counts = self.counts()
+        key = (counts["historical_windows"], counts["historical_snapshots"])
+        if self._evidence_cache and self._evidence_cache[0] == key:
+            return self._evidence_cache[1]
+        if not key[0]:
+            evidence = {}
+        else:
+            data = self._backtest_data()
+            evidence = {s["name"]: self.backtest(s, data=data)
+                        for s in SETUPS}
+        self._evidence_cache = (key, evidence)
+        return evidence
+
+    def pick_setup(self, name):
+        setup = next((s for s in SETUPS if s["name"] == name), None)
+        if setup is None:
+            raise ValueError("That setup does not exist.")
+        self.save_settings({k: str(setup[k]) for k in SETTING_FIELDS})
+        self.farm.set_setting("trading_setup_name", name)
+        self.audit("settings", "Setup picked with one click: %s. "
+                   "Paper only, nothing was pre-picked." % name)
+        return setup
+
+    def setup_name(self):
+        if any(v is None for v in self.settings().values()):
+            return ""
+        return self.farm.get_setting("trading_setup_name", "") \
+            or "My own numbers"
+
+    def next_step(self):
+        """The one next click: how to do it and what it gets you."""
+        counts = self.counts()
+        if not counts["historical_windows"]:
+            return {"key": "history", "button": "Get Real History",
+                    "text": "Click Get Real History, then pick how "
+                            "many days to download. You get each past "
+                            "window's target, its minute-by-minute Yes "
+                            "and No prices, and how it ended, so a rule "
+                            "can be tested on what really happened."}
+        if counts["historical_windows"] < 50:
+            return {"key": "history", "button": "Get More History",
+                    "text": "You have only %d past windows, too few to "
+                            "tell luck from a rule that works. Click "
+                            "Get More History and pick more days; "
+                            "windows already saved are skipped."
+                            % counts["historical_windows"]}
+        if not self.setup_name():
+            return {"key": "setup", "button": "Pick a Setup",
+                    "text": "You have %d past windows to test on. "
+                            "Click Pick a Setup and choose one rule; "
+                            "each card shows what it would have made or "
+                            "lost on your history, and nothing trades "
+                            "yet." % counts["historical_windows"]}
+        if not self.farm.get_setting("trading_last_backtest"):
+            return {"key": "test", "button": "Test My Setup",
+                    "text": "%s is picked. Click Test My Setup to "
+                            "replay it over your past windows with fake "
+                            "money and fees counted, so you see the "
+                            "result before using it live."
+                            % self.setup_name()}
+        if self.farm.get_setting("trading_recording") != "1":
+            return {"key": "live", "button": "Start Live Recording",
+                    "text": "Your rule is tested. Click Start Live "
+                            "Recording to save the current window's "
+                            "prices every 20 seconds; recording alone "
+                            "never trades."}
+        return {"key": "paper", "button": "See Live and Paper",
+                "text": "Prices are being saved every 20 seconds. "
+                        "Click See Live and Paper to watch the current "
+                        "window, or open Paper to turn your rule on "
+                        "with fake money."}
 
     # -- proposer, Risk, paper execution, Grader ---------------------------
     def model_view(self, snapshot=None, window=None, now=None):
@@ -605,8 +1380,12 @@ class TradingHive:
         now = time.time() if now is None else now
         missing = self.missing(auto=min_edge is not None)
         if missing:
-            return self._refuse("Missing numbers you have to type: "
-                                + ", ".join(missing) + ".", ts=now)
+            return self._refuse(
+                "No setup picked yet, so there are no paper numbers. "
+                "Open Trading Base, 2 Pick Setup, and pick a named "
+                "setup with one click (or change the numbers "
+                "yourself). Missing: " + ", ".join(missing) + ".",
+                ts=now)
         snapshot = snapshot or self.latest_snapshot()
         window = window or (self.window(snapshot["ticker"]) if snapshot else None)
         s = self.settings()
@@ -643,9 +1422,10 @@ class TradingHive:
         now = time.time() if now is None else now
         missing = self.missing(auto=True)
         if missing:
-            return self._refuse("Edge rule cannot run. Missing numbers you "
-                                "have to type: " + ", ".join(missing) + ".",
-                                ts=now)
+            return self._refuse(
+                "The edge rule cannot run without a setup. Open "
+                "Trading Base, 2 Pick Setup, and pick one with one "
+                "click. Missing: " + ", ".join(missing) + ".", ts=now)
         snapshot = self.latest_snapshot()
         window = self.window(snapshot["ticker"]) if snapshot else None
         model = self.model_view(snapshot, window) if snapshot else {}
@@ -754,7 +1534,7 @@ class TradingHive:
         self.write_memory(
             "bases/trading/record.md",
             "# Trading record (from the database)\n\n"
-            "- Windows: %d (%d settled, %d with your snapshots)\n"
+            "- Windows: %d (%d settled, %d recorded live by you)\n"
             "- Snapshots: %d\n- Paper trades: %d (%d settled)\n"
             "- Paper result after fees: $%.2f\n- Fees: $%.2f\n"
             "- Vault: $%.2f\n\nSource: kalshi tables in the hive database. "
@@ -794,7 +1574,7 @@ class TradingHive:
             "# Dreaming report", "",
             "Deterministic pass. Every number below came from code reading "
             "the record. Nothing was changed.", "",
-            "- Windows: %d (%d settled, %d with your snapshots, %d snapshots)"
+            "- Windows: %d (%d settled, %d recorded live by you, %d snapshots)"
             % (c["windows"], c["settled"], c["recorded"], c["snapshots"]),
             "- Up: %s of settled windows. Near 50 percent is close to a "
             "coin flip." % ("unknown" if board["up_pct"] is None
@@ -870,8 +1650,10 @@ class TradingHive:
                          else "off",
                          "stopped" if self.farm.get_setting("trading_stopped") == "1"
                          else "allowed"),
-            "Record: %d windows, %d settled, %d snapshots of your own."
-            % (c["windows"], c["settled"], c["snapshots"]),
+            "Record: %d windows, %d settled, %d with real 1-minute "
+            "history, %d live snapshots of your own."
+            % (c["windows"], c["settled"], c["historical_windows"],
+               c["live_snapshots"]),
             "Kalshi paper book (separate from production money): %d trades, "
             "$%.2f after $%.2f fees, vault $%.2f%s."
             % (c["paper"], b["pnl"], b["fees"], b["vault"],
@@ -887,10 +1669,9 @@ class TradingHive:
                     "$%.2f" % w["target"] if w and w["target"] else "missing",
                     "%.1fc" % (snap["yes_ask"] * 100) if snap["yes_ask"] else "missing",
                     "%.1fc" % (snap["no_ask"] * 100) if snap["no_ask"] else "missing"))
-        missing = self.missing(auto=True)
-        if missing:
-            lines.append("Numbers still yours to type in Trading Base: "
-                         + ", ".join(missing) + ".")
+        step = self.next_step()
+        lines.append("Next step: " + step["text"] + " Button: "
+                     + step["button"] + " (Start Here tab).")
         return "\n".join(lines)
 
     def why_last_loss(self):
