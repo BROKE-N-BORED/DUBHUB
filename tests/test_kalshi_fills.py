@@ -76,7 +76,7 @@ class TestLiveFills(TradingCase):
         self.assertTrue(queued["pending"])
         self.assertEqual(self.t.paper_trades(), [])
         self.client.book = BOOK  # only 4 at the 40c limit you saw
-        poll = self.t.poll_once(now=self.now + 20)
+        poll = self.t.poll_once(now=self.now + 60)
         self.assertEqual(poll.executions[0]["filled"], 4)
         order = self.t.paper_orders()[0]
         self.assertEqual((order["state"], order["requested"]), ("partial", 10))
@@ -127,7 +127,7 @@ class TestLiveFills(TradingCase):
         self.t.enter_paper("yes", now=self.now)
         again = TradingHive(self.farm, self.client, feed_getter)
         self.assertEqual(len(again.paper_orders(state="pending")), 1)
-        again.poll_once(now=self.now + 20)
+        again.poll_once(now=self.now + 60)
         self.assertEqual(again.paper_orders()[0]["state"], "filled")
         self.assertEqual(again.paper_trades()[0]["contracts"], 10)
 

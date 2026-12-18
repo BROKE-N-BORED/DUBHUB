@@ -1,4 +1,5 @@
 """Spot and arbitrage lanes: invariants, engine, books, screens."""
+from tests.proof_fixture import qualify_test_strategies
 import hashlib
 import json
 import math
@@ -45,6 +46,7 @@ class SpotCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.farm = Farm(self.root / "data")
+        qualify_test_strategies(self.farm)  # test proof fixture
         self.s = self.farm.spot
 
     def typed(self, policy="CUT_LOSSES"):
@@ -120,7 +122,10 @@ class TestEngine(SpotCase):
         c = make_campaign("BTC-USD", "CYCLE_GRID", dict(CFG),
                           scan_row(), 0)
         lots = [l["money"] for l in c["lots"]]
-        self.assertEqual(len(set(lots)), 1)          # no martingale
+        # Initial position is half the deployable money; adds are
+        # equal and never grow -- no martingale, no parked $0.
+        self.assertAlmostEqual(lots[0], sum(lots) / 2)
+        self.assertEqual(len(set(lots[1:])), 1)
         self.assertLess(sum(lots), 250)              # cash reserve
         level = c["lots"][0]["level"]
         fills = advance(c, 3600, level, 100, 99)
@@ -228,15 +233,16 @@ class TestSpotWindow(SpotCase):
         app.setStyleSheet(STYLE)
         w = Window(self.farm)
         w.resize(1366, 768); w.show(); app.processEvents()
+        w._show_trading("coins"); app.processEvents()
         self.assertTrue(all(f.text() == "" for f in w.spot_fields.values()))
         self.assertIn("not picked", w.spot_policy.text())
         self.assertEqual(w.scan_table.currentRow(), -1)
         live = [b for b in w.findChildren(QPushButton)
-                if b.text().startswith("Live Trading")]
+                if b.text().startswith("Real Trading Is Off")]
         self.assertTrue(live and not live[0].isEnabled())
         labels = [w.trading_tabs.tabText(i)
                   for i in range(w.trading_tabs.count())]
-        self.assertIn("Coins", labels); self.assertIn("Arbitrage", labels)
+        self.assertIn("Coins", labels); self.assertIn("Price Gaps", labels)
         for b in w.findChildren(QPushButton):
             self.assertNotIn("&", b.text())
         w.close()

@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from tests.proof_fixture import qualify_test_strategies
 from agent_farm.core import Coordinator, Farm, approve
 from agent_farm.trading import TradingHive, iso, taker_fee
 
@@ -65,6 +66,7 @@ class TradingCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.farm = Farm(self.root / "data")
+        qualify_test_strategies(self.farm)  # test proof fixture
         self.now = time.time()
         self.client = FakeKalshi(self.now)
         self.t = TradingHive(self.farm, self.client, feed_getter)
@@ -109,10 +111,12 @@ class TestTradingHive(TradingCase):
         poll = self.t.poll_once(now=self.now)
         self.assertTrue(poll.ok, poll.errors)
         self.assertEqual(poll.standin, 65000)
-        entered = self.t.run_edge_rule(now=self.now)
+        # Legacy edge rule retired 2026-12-15; the loop below is
+        # the proven manual paper entry (test proof fixture).
+        entered = self.t.enter_paper("yes", now=self.now)
         self.assertTrue(entered["ok"], entered)
         self.assertEqual(self.t.paper_trades(), [])  # no instant fill
-        self.t.poll_once(now=self.now + 20)  # next check, real book
+        self.t.poll_once(now=self.now + 60)  # next check, real book
         trade = self.t.paper_trades()[0]
         self.assertEqual((trade["book"], trade["side"], trade["state"]),
                          ("kalshi-15m-paper", "yes", "open"))
@@ -145,15 +149,14 @@ class TestTradingHive(TradingCase):
         self.assertEqual(playbook.read_text(), before)
         approval = self.farm.one(
             "SELECT * FROM approvals WHERE kind='dreaming' AND status='waiting'")
-        done = approve(self.farm, approval["id"], self.root, self.root / "out")
-        self.assertIn("No rule", done["result"])
-        self.assertIn("evidence, not an edge", playbook.read_text())
+        self.assertIsNone(approval)  # no-change: report only, no click owed
+        self.assertEqual(playbook.read_text(), before)
 
     def test_separate_books(self):
         self.numbers()
         self.t.poll_once(now=self.now)
         self.assertTrue(self.t.enter_paper("yes", now=self.now)["ok"])
-        self.t.poll_once(now=self.now + 20)
+        self.t.poll_once(now=self.now + 60)
         self.farm.record_income("templates", 25, "real sale Joshua recorded")
         self.farm.upsert_money("templates", "Template Pack", "ready to sell")
         # Real production income never funds or changes the paper book.
@@ -215,9 +218,11 @@ class TestTradingWindow(TradingCase):
         w.resize(1366, 768); w.show(); app.processEvents()
         self.assertIn("Trading Base",
                       [w.tabs.tabText(i) for i in range(w.tabs.count())])
+        w._show_trading("live"); app.processEvents()
         self.assertTrue(all(b.text() == "" for b in w.trade_fields.values()))
         self.assertFalse(w.auto_box.isChecked())
-        self.assertFalse(w.trade_timer.isActive())
+        # Timer on, lanes gated inside: Kalshi off never stops coins.
+        self.assertTrue(w.trade_timer.isActive())
         self.assertGreaterEqual(len(w.torus.rows), 40)
         self.assertGreaterEqual(len(w.spiral.rows), 40)
         for b in w.findChildren(QPushButton):

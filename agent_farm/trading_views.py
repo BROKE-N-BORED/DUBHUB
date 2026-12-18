@@ -1,7 +1,10 @@
 """Painted trading views in the hive material: dark glass, creep
-green and teal, amber core light. Adapted from Joshua's recorder.
+green and teal, amber core light. Adapted from your recorder.
 Dots and lines are cached pixmaps, rebuilt only when data changes."""
+from .timeutil import format_time as _local_time, local_datetime
 import math
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from datetime import datetime
 
 from PySide6.QtCore import Qt, Signal
@@ -42,8 +45,8 @@ class PriceChart(QWidget):
         if len(self.rows) < 2:
             p.setPen(MUTED)
             p.drawText(self.rect(), Qt.AlignCenter,
-                       "No price line yet. Press Start Recording above "
-                       "and live snapshots draw it within a minute.")
+                       "No price line yet. The hive draws it from the "
+                       "prices it saves every minute.")
             return
         vals = [r["standin"] for r in self.rows]
         if self.target:
@@ -77,7 +80,7 @@ class PriceChart(QWidget):
         p.setBrush(QBrush(AMBER)); p.setPen(Qt.NoPen)
         p.drawEllipse(int(pts[-1][0]) - 5, int(pts[-1][1]) - 5, 10, 10)
         p.setPen(MUTED)
-        fmt = lambda t: datetime.fromtimestamp(t).strftime("%I:%M %p")
+        fmt = lambda t: _local_time(t, with_zone=True)
         p.drawText(left, self.height() - 7, fmt(t0))
         p.drawText(right - 70, self.height() - 7, fmt(t1))
 
@@ -130,8 +133,8 @@ class DotView(QWidget):
             else:
                 p.setPen(MUTED)
                 p.drawText(self.rect(), Qt.AlignCenter,
-                           "Nothing to draw yet. Press Get More History "
-                           "below and real windows fill this in.")
+                           "Nothing to draw yet. Recorded windows fill "
+                           "this in by themselves.")
             p.end()
         QPainter(self).drawPixmap(0, 0, self._cache)
 
@@ -140,7 +143,7 @@ class Torus(DotView):
     """Around the ring is the time of day, around the tube is the day."""
     def draw(self, p):
         rows = [w for w in self.rows if w["close_ts"]]
-        days = sorted({datetime.fromtimestamp(w["close_ts"]).date() for w in rows})
+        days = sorted({local_datetime(w["close_ts"]).date() for w in rows})
         day_at = {d: i for i, d in enumerate(days)}
         cx, cy = self.width() / 2, self.height() / 2
         R = min(self.width() * 0.34, self.height() * 0.40)
@@ -148,7 +151,7 @@ class Torus(DotView):
         tilt, spin = math.radians(62), math.radians(-18)
         placed = []
         for w in rows:
-            d = datetime.fromtimestamp(w["close_ts"])
+            d = local_datetime(w["close_ts"])
             theta = 2 * math.pi * (d.hour * 3600 + d.minute * 60) / 86400 - math.pi / 2
             phi = 2 * math.pi * day_at[d.date()] / max(1, len(days))
             x = (R + r * math.cos(phi)) * math.cos(theta)
@@ -178,7 +181,7 @@ class Spiral(DotView):
     """One loop per day, midnight at the top, oldest in the middle."""
     def draw(self, p):
         rows = [w for w in self.rows if w["close_ts"]]
-        days = sorted({datetime.fromtimestamp(w["close_ts"]).date() for w in rows})
+        days = sorted({local_datetime(w["close_ts"]).date() for w in rows})
         day_at = {d: i for i, d in enumerate(days)}
         cx, cy = self.width() / 2, self.height() / 2
         maxr = min(self.width(), self.height()) / 2 - 24
@@ -190,7 +193,7 @@ class Spiral(DotView):
         p.drawText(int(cx) - 28, 16, "midnight")
         self.points = []
         for w in sorted(rows, key=lambda x: x["close_ts"]):
-            d = datetime.fromtimestamp(w["close_ts"])
+            d = local_datetime(w["close_ts"])
             a = 2 * math.pi * (d.hour * 3600 + d.minute * 60) / 86400 - math.pi / 2
             rr = 18 + (maxr - 18) * (day_at[d.date()] + 1) / max(1, len(days))
             x, y = cx + rr * math.cos(a), cy + rr * math.sin(a)

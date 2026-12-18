@@ -114,9 +114,9 @@ QLabel#title { font-size:19px; font-weight:bold; color:#f2f7e9; }
 QLabel#wordmark { font-size:21px; font-weight:bold; color:#f5f9ec; }
 QLabel#hint { color:#b9cbb6; }
 QLabel#activity { color:#a9e8cf; padding-right:10px; }
-QScrollBar:vertical { background:rgba(6,18,18,90); width:9px; margin:2px; }
+QScrollBar:vertical { background:rgba(10,30,28,200); width:14px; margin:2px; border:1px solid rgba(120,220,190,70); border-radius:7px; }
 QScrollBar:horizontal { background:rgba(6,18,18,90); height:9px; margin:2px; }
-QScrollBar::handle { background:rgba(110,220,196,105); border-radius:4px;
+QScrollBar::handle { background:rgba(120,230,205,190); border-radius:6px;
   min-height:28px; min-width:28px; }
 QScrollBar::handle:hover { background:rgba(130,240,212,170); }
 QScrollBar::add-line, QScrollBar::sub-line { height:0; width:0; }
@@ -125,17 +125,21 @@ QToolTip { background:#0c1a17; color:#eef4e7;
   border:1px solid rgba(150,240,214,110); }
 QFrame#card {
   background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
-    stop:0 rgba(190,245,228,38), stop:0.5 rgba(16,42,42,150),
-    stop:1 rgba(5,16,18,185));
+    stop:0 rgba(18,44,40,242), stop:0.5 rgba(9,28,26,242),
+    stop:1 rgba(6,19,17,246));
   border:1px solid rgba(150,240,218,82); border-radius:14px; }
 QFrame#next {
   background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
-    stop:0 rgba(255,227,163,62), stop:0.5 rgba(52,52,30,165),
-    stop:1 rgba(10,24,20,195));
+    stop:0 rgba(34,36,22,244), stop:0.5 rgba(14,28,24,244),
+    stop:1 rgba(7,20,18,248));
   border:1px solid rgba(255,207,125,165); border-radius:14px; }
 QLabel#cardTitle { font-size:15px; font-weight:bold; color:#f2f7e9; }
 QLabel#guide { color:#d8e8d2; }
 QLabel#evidence { color:#a9e8cf; }
+QLabel#plainBig { font-size:30px; font-weight:bold; color:#f5f9ec; }
+QLabel#plainNumber { font-size:24px; font-weight:bold; color:#f5f9ec; }
+QLabel#plainLabel { font-size:13px; font-weight:bold; color:#a9e8cf; }
+QLabel#plainText { font-size:16px; color:#e6f0df; }
 QScrollArea { background:transparent; border:0; }
 QScrollArea > QWidget > QWidget { background:transparent; }
 QProgressBar { background:rgba(4,14,15,190); color:#eef4e7;
@@ -154,6 +158,48 @@ QCheckBox::indicator:checked { background:#2fae93;
 QPushButton#send:disabled {
   background:rgba(20,42,42,170); color:rgba(220,235,220,120);
   border:1px solid rgba(170,240,220,45); }
+
+/* DUBHUB home: four screens, one stop, trade cards. */
+QPushButton#nav { padding:7px 20px; border-radius:12px; font-size:14px; }
+QPushButton#nav:checked {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(210,255,238,130), stop:0.4 rgba(34,130,116,205),
+    stop:1 rgba(10,62,60,225));
+  color:#ffffff; font-weight:bold;
+  border:1px solid rgba(150,255,226,215); }
+QPushButton#stopButton {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(150,52,42,190), stop:1 rgba(80,20,16,215));
+  color:#ffe3dc; font-weight:bold;
+  border:1px solid rgba(255,150,130,190); border-radius:12px;
+  padding:7px 16px; }
+QPushButton#stopButton:hover { border-color:rgba(255,190,175,240); }
+QPushButton#needsButton {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 #ffe3a3, stop:1 #b06a16);
+  color:#2a1602; font-weight:bold; border-radius:11px; padding:7px 16px; }
+QLabel#statusLine { font-size:19px; font-weight:bold; }
+QLabel#mathLine { font-size:13px; color:#cfe3cf; }
+QLabel#filterBanner { font-size:16px; font-weight:bold; color:#eafff4;
+  background:rgba(6,19,17,238); border:1px solid rgba(120,220,190,110);
+  border-radius:12px; padding:6px 14px; }
+QSlider::groove:horizontal { height:10px; border-radius:5px;
+  background:rgba(120,200,180,60); }
+QSlider::handle:horizontal { width:26px; margin:-8px 0; border-radius:13px;
+  background:#5eead4; border:2px solid #d9fff4; }
+QCheckBox { font-size:15px; font-weight:bold; }
+QLabel#laneLine { font-size:14px; font-weight:bold; }
+QLabel#watchingText { font-size:13px; color:#d8f2e2; }
+QLabel#activityText { font-size:12.5px; color:#b9cbb6; }
+QLabel#chatResult { font-size:14px; color:#e6f0df; }
+QLabel#tradeName { font-size:15px; font-weight:bold; color:#f2f7e9; }
+QLabel#tradeAmount { font-size:16px; font-weight:bold; color:#ffcf7d; }
+QLabel#laneTag { font-size:10px; font-weight:bold; color:#0b201d;
+  background:rgba(120,235,205,200); border-radius:7px; padding:2px 7px; }
+QFrame#tradeCard {
+  background:qlineargradient(x1:0,y1:0,x2:0,y2:1,
+    stop:0 rgba(14,36,32,240), stop:1 rgba(6,19,17,244));
+  border:1px solid rgba(150,240,218,60); border-radius:12px; }
 """
 
 _backdrop_cache = {}
@@ -226,8 +272,8 @@ def backdrop(width, height):
     # A breath of dark in the middle so text on glass stays readable,
     # and a vignette so the edges fall away.
     shade = QRadialGradient(width / 2, height / 2, max(width, height) * 0.72)
-    shade.setColorAt(0, QColor(2, 8, 9, 66))
-    shade.setColorAt(0.7, QColor(2, 8, 9, 30))
+    shade.setColorAt(0, QColor(2, 8, 9, 128))
+    shade.setColorAt(0.7, QColor(2, 8, 9, 96))
     shade.setColorAt(1, QColor(0, 4, 5, 150))
     p.fillRect(0, 0, width, height, QBrush(shade))
     p.end()
@@ -347,7 +393,7 @@ class HiveView(QWidget):
         self.compact = compact
         self.bases = []
         self.phase = 0.0
-        self.setMinimumHeight(132 if compact else 238)
+        self.setMinimumHeight(104 if compact else 196)
         self._timer = QTimer(self)
         self._timer.setInterval(90)
         self._timer.timeout.connect(self._pulse)
@@ -370,7 +416,7 @@ class HiveView(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
         cx, cy = w / 2, h * (0.56 if self.compact else 0.46)
-        rx = w * (0.40 if self.compact else 0.405)
+        rx = min(w * (0.40 if self.compact else 0.405), h * 2.35)
         ry = h * (0.31 if self.compact else 0.25)
         self._ground(p, cx, cy, rx * 1.22, ry * 1.30)
         spots = []
@@ -389,7 +435,7 @@ class HiveView(QWidget):
         for y, x, depth, base in sorted(spots):
             if y >= cy:
                 self._base_node(p, x, y, depth, base)
-        if not self.compact:
+        if not self.compact and len(self.bases) <= 6:
             p.setFont(self._font(10, True, 2))
             self._text(p, QRectF(cx - 80, cy + min(h * 0.27, 68) + 10, 160, 16),
                        "MAIN BASE", QColor(255, 222, 168))
@@ -542,8 +588,12 @@ class HiveView(QWidget):
                     AMBER if running else QColor(150, 235, 214))
         if not self.compact:
             name = str(base.get("name", ""))
-            p.setFont(self._font(10, True))
-            self._text(p, QRectF(x - 88, y + r + 8, 176, 15), name, CREAM)
+            many = len(getattr(self, "bases", [])) > 6
+            if many and len(name) > 24:
+                name = name[:23] + "…"
+            label_y = y - r - 24 if depth < 0.5 else y + r + 8
+            p.setFont(self._font(9 if many else 10, True))
+            self._text(p, QRectF(x - 85, label_y, 170, 15), name, CREAM)
             bits = ["%d drone%s" % (drones, "" if drones == 1 else "s")]
             if running:
                 bits.append("%d running" % running)
@@ -551,6 +601,7 @@ class HiveView(QWidget):
                 bits.append("%d done" % done)
             if failed:
                 bits.append("%d failed" % failed)
-            p.setFont(self._font(8))
-            self._text(p, QRectF(x - 88, y + r + 22, 176, 13),
-                       "  ·  ".join(bits), QColor(168, 200, 182))
+            if not many:
+                p.setFont(self._font(8))
+                self._text(p, QRectF(x - 70, label_y + 14, 140, 13),
+                           "  ·  ".join(bits), QColor(168, 200, 182))

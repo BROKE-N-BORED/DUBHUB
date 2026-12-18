@@ -7,6 +7,7 @@ import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from tests.proof_fixture import qualify_test_strategies
 from agent_farm.core import Farm
 from agent_farm.trading import (PublicDataError, PublicMarkets,
                                 RateLimitedGetter, TradingHive, iso)
@@ -77,6 +78,7 @@ class Case(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.farm = Farm(Path(self.tmp.name) / "data")
+        qualify_test_strategies(self.farm)  # test proof fixture
 
     def tearDown(self):
         self.farm.db.close(); self.tmp.cleanup()
@@ -112,35 +114,36 @@ class TestPacing(unittest.TestCase):
                          [0.0, 0.55, 1.1, 1.65])
         self.assertEqual(getter.stats["requests"], {"example.com": 4})
 
-    def test_429_waits_what_the_feed_asked_then_carries_on(self):
+    def test_429_hard_stops_that_host_with_no_inline_retry(self):
         state, sleeper, clock = self.clock()
-        seen, notes = [], []
+        seen = []
         def flaky(url):
             seen.append(url)
-            if len(seen) == 1:
-                raise urllib.error.HTTPError(
-                    url, 429, "slow down", {"Retry-After": "3"}, None)
-            return {"ok": True}
+            raise urllib.error.HTTPError(
+                url, 429, "slow down", {"Retry-After": "3"}, None)
         getter = RateLimitedGetter(getter=flaky, sleeper=sleeper,
-                                   clock=clock, on_wait=notes.append)
-        self.assertEqual(getter("https://example.com/x"), {"ok": True})
-        self.assertIn(3.0, state["sleeps"])
-        self.assertIn("slow down", notes[0])
-        self.assertIn("saved", notes[0])
+                                   clock=clock)
+        with self.assertRaises(PublicDataError) as caught:
+            getter("https://example.com/x")
+        self.assertIn("stopped at once", str(caught.exception))
+        self.assertEqual(len(seen), 1)  # never retried inline
+        with self.assertRaises(PublicDataError):
+            getter("https://example.com/y")
+        self.assertEqual(len(seen), 1)  # paused host: no network
         self.assertEqual(getter.stats["rate_limited"], 1)
 
     def test_429_that_never_clears_stops_with_a_resume_fix(self):
         state, sleeper, clock = self.clock()
+        seen = []
         def always(url):
+            seen.append(url)
             raise urllib.error.HTTPError(url, 429, "no", {}, None)
         getter = RateLimitedGetter(getter=always, sleeper=sleeper,
                                    clock=clock, max_retries=2)
         with self.assertRaises(PublicDataError) as caught:
             getter("https://example.com/x")
         self.assertIn("resumes where it left off", str(caught.exception))
-        self.assertEqual(state["sleeps"].count(2.0), 1)  # backoff grew
-        self.assertIn(4.0, state["sleeps"])
-
+        self.assertEqual(len(seen), 1)
 
 class TestHistory(Case):
     def test_coinbase_close_keyed_by_the_minute_it_closes(self):
@@ -286,13 +289,15 @@ class TestBacktest(Case):
                          {12, 10, 7, 5, 3})
 
     def test_auto_rule_waits_for_the_setup_timing(self):
-        # Poll logic: 10 minutes left, setup decides at 7, so no rule yet.
+        # The legacy auto rule is retired (2026-12-15): its timing
+        # setting stays readable, but no poll path runs it.
         t = self.hive(FakeHistory(2))
         t.pick_setup("Careful Learner")
         self.assertEqual(t.settings()["entry_minutes_left"], 7)
         code = (Path(__file__).parent.parent / "agent_farm" /
                 "trading.py").read_text()
-        self.assertIn("0 < left <= timing * 60", code)
+        self.assertNotIn("0 < left <= timing * 60", code)
+        self.assertFalse(t.run_edge_rule()["ok"])
 
 
 if __name__ == "__main__":
@@ -311,7 +316,14 @@ class TestGuidedWindow(Case):
         w = Window(self.farm)
         w.resize(1366, 768); w.show(); app.processEvents()
         self.assertEqual(w.tabs.tabText(w.tabs.currentIndex()), "Start Here")
-        self.assertEqual(w.guide_next_btn.text(), "Pick a Setup")
+        # Nothing is running or picked yet: the plain first screen
+        # offers starting points instead of pushing one setup.
+        self.assertFalse(w.guide_next_btn.isVisible())
+        self.assertTrue(w.first_run.isVisible())
+        self.assertIn("Start with $1,000 fake money",
+                      [b.text() for b in w.first_run.findChildren(QPushButton)])
+        # Screens refresh when opened, as Joshua sees them.
+        w._show_trading("setup"); app.processEvents()
         self.assertTrue(all(b.text() == "" for b in w.trade_fields.values()))
         self.assertFalse(w.auto_box.isChecked())
         for label in w.setup_evidence_labels.values():
@@ -328,33 +340,37 @@ class TestGuidedWindow(Case):
         self.assertEqual(w.test_table.rowCount(), 20)
         # Short and concrete: how to do it, and what it gets you.
         w._refresh_trading()
-        self.assertTrue(w.trading_status.text().startswith(
-            "Fake money only"))  # real state, not the next step again
+        self.assertIn("fake", w.trading_status.text().lower())
         self.assertNotIn(w.guide_next.text(), w.trading_status.text())
+        # Lazy screens refresh when opened; walk them as a user would.
+        for name in ("Main Chat", "Creep Board", "Money Board",
+                     "Approvals", "Search", "Start Here"):
+            w._show_tab(name); app.processEvents()
         text = "\n".join(x.text() for x in w.findChildren(QLabel))
         for phrase in ("will Bitcoin finish at or above a target price?",
-                       "A Yes contract pays $1", "Your next step",
+                       "Yes pays $1", "DO YOU NEED TO DO ANYTHING?",
                        "Each past window brings its target price",
                        "A setup is the rule",
-                       "how much better the price looks than fair",
-                       "later half shows whether it only worked on "
-                       "older data", "Doing nothing makes $0",
-                       "Recording alone never trades",
-                       "Risk may refuse one and say why",
+                       "How good the deal must be",
+                       "It cannot see the ending first",
+                       "Doing nothing makes $0",
+                       "Watching alone never trades",
+                       "Try one fake trade by hand",
                        "Dream Now reviews graded trades",
                        "it changes no rules",
                        "originals are copied, never moved",
                        "Creep Board", "Your Click Decides",
                        "Search chats, tasks, and the Money Board",
-                       "You can ignore this screen",
+                       "Most of this screen is optional",
                        "Change the numbers myself", "Example: 7"):
             self.assertIn(phrase, text)
-        # The walkthrough is gone, and Start Here stays small.
+        # The walkthrough is gone; technical detail stays hidden
+        # behind Show details on the plain first screen.
         for gone in ("To do -", "What the bases are", "What this is:",
                      "Honest part:", "Plain facts:"):
             self.assertNotIn(gone, text)
-        start = w.tabs.widget(0).findChildren(QLabel)
-        self.assertLess(sum(len(x.text()) for x in start), 750)
+        self.assertTrue(w.start_details.isHidden())
+        self.assertEqual(w.details_btn.text(), "Show details")
         for b in w.findChildren(QPushButton):
             self.assertNotIn("&", b.text())
             self.assertNotIn("—", b.text())

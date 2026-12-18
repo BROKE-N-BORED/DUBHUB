@@ -14,6 +14,29 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from agent_farm.core import (Coordinator, Farm, OllamaClient, OllamaError,
                              approve, detect_lane, plan_request, ram_status)
 
+def _real_wav(path, hz=8000):
+    import struct, wave
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(hz)
+        w.writeframes(b"".join(struct.pack("<h", 8000 if i % 2 else -8000)
+                                for i in range(hz // 2)))
+    return path.read_bytes()
+
+
+def _real_als(path):
+    import gzip
+    path.write_bytes(gzip.compress(
+        b'<?xml version="1.0"?><Ableton><LiveSet><Tempo>'
+        b'<Manual Value="128"/></Tempo></LiveSet></Ableton>'))
+
+
+def _real_midi(path):
+    track = b"\x00\xff\x51\x03\x07\xa1\x20\x00\xff\x2f\x00"
+    path.write_bytes(b"MThd" + (6).to_bytes(4, "big") + b"\x00\x01\x00\x01\x01\xe0"
+                     + b"MTrk" + len(track).to_bytes(4, "big") + track)
+
+
+
 
 class MockOllama(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -40,10 +63,10 @@ class FarmCase(unittest.TestCase):
         root = Path(self.tmp.name)
         self.data, self.source, self.out = root/"data", root/"templates", root/"out"
         (self.source/"kits").mkdir(parents=True)
-        (self.source/"song-template.als").write_bytes(b"ALS" * 400)
-        (self.source/"kits"/"drums.wav").write_bytes(b"RIFF" * 300)
-        (self.source/"kits"/"bass.mid").write_bytes(b"MThd" * 50)
-        (self.source/"copy-of-drums.wav").write_bytes(b"RIFF" * 300)  # dupe
+        _real_als(self.source/"song-template.als")
+        _wav = _real_wav(self.source/"kits"/"drums.wav")
+        _real_midi(self.source/"kits"/"bass.mid")
+        (self.source/"copy-of-drums.wav").write_bytes(_wav)  # dupe
         (self.source/"empty.wav").write_bytes(b"")
         self.farm = Farm(self.data)
 
@@ -71,7 +94,7 @@ class TestRealMoneyLoop(FarmCase):
             self.assertIn("files/kits/drums.wav", names)
             self.assertNotIn("files/copy-of-drums.wav", names)  # dupe out
             self.assertNotIn("files/empty.wav", names)
-            self.assertEqual(zz.read("files/kits/drums.wav"), b"RIFF" * 300)
+            self.assertEqual(zz.read("files/kits/drums.wav"), (self.source/"kits"/"drums.wav").read_bytes())
             for i in zz.infolist():
                 self.assertIn(i.external_attr >> 16, (0o100755, 0o100644))
         self.assertTrue((self.source/"kits"/"drums.wav").exists())  # copied
@@ -81,8 +104,8 @@ class TestRealMoneyLoop(FarmCase):
                     "listing/NEXT-STEP.txt"):
             self.assertTrue((out/rel).is_file(), rel)
         self.assertTrue(list((out/"agent-notes").glob("*.md")))  # model ran
-        item = self.farm.one("SELECT * FROM money_items WHERE name='Template Pack'")
-        self.assertEqual(item["status"], "ready to sell")
+        item = self.farm.one("SELECT * FROM money_items WHERE name='Templates'")
+        self.assertEqual(item["status"], "draft")  # no title/price/licence yet
         self.assertEqual(item["price"], "")  # never invented
         self.assertTrue(self.farm.q(
             "SELECT * FROM approvals WHERE kind='outward' AND status='waiting'"))
@@ -94,7 +117,7 @@ class TestRealMoneyLoop(FarmCase):
         self.farm = Farm(self.data)
         self.assertEqual(len(self.farm.q("SELECT * FROM tasks WHERE status='done'")), 4)
         self.assertIsNotNone(self.farm.one(
-            "SELECT * FROM money_items WHERE name='Template Pack'"))
+            "SELECT * FROM money_items WHERE name='Templates'"))
 
     def test_no_model_still_works(self):
         r = Coordinator(self.farm).submit(
@@ -117,8 +140,10 @@ class TestRealMoneyLoop(FarmCase):
     def test_funding_rule_and_income(self):
         Coordinator(self.farm).submit(
             "update the grants and funding tracker", self.source, self.out)
-        item = self.farm.one("SELECT * FROM money_items WHERE name='Emergent Ventures'")
-        self.assertIn("your own words", item["blocked_on"])
+        # No seeded funding rows (2026-12-16 audit): unverified funders
+        # are never shown as work waiting.
+        self.assertEqual(self.farm.q("SELECT * FROM money_items "
+                                     "WHERE lane='funding'"), [])
         self.assertEqual(self.farm.income_total(), 0)
         self.farm.record_income("templates", 25, "first sale, recorded by Joshua")
         self.assertEqual(self.farm.income_total(), 25)
@@ -137,7 +162,7 @@ class TestRealMoneyLoop(FarmCase):
             "run command: echo farm-ok", self.source, self.out)
         self.assertIn("waiting for your click", r["summary"])
         a = self.farm.one("SELECT * FROM approvals WHERE kind='shell'")
-        done = approve(self.farm, a["id"], self.source, self.out)
+        done = approve(self.farm, a["id"], self.source, self.out, confirmed=True)
         self.assertIn("farm-ok", done["result"])
 
     def test_promote_search_and_new_base(self):
@@ -161,7 +186,8 @@ class TestRealMoneyLoop(FarmCase):
 
     def test_seeded_hive(self):
         lanes = {b["lane"] for b in self.farm.q("SELECT lane FROM bases")}
-        self.assertTrue({"templates", "services", "products", "funding"} <= lanes)
+        self.assertFalse(lanes & {"templates", "services", "products",
+                                  "funding", "games", "content"})
         self.assertTrue(self.farm.q("SELECT * FROM agents"))
         self.assertEqual(self.farm.get_setting("concurrency", "1"), "1")
 
@@ -183,7 +209,8 @@ class TestWindow(unittest.TestCase):
             self.assertGreater(main.child(0).childCount(), 1)  # drones/chats
             tabs = w.findChild(QTabWidget)
             self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
-                             ["Start Here", "Main Chat", "Trading Base", "Creep Board", "Money Board",
+                             ["Start Here", "Main Chat", "Trading Base", "Polymarket",
+                              "Creep Board", "Money Board",
                               "Approvals", "Search", "Settings"])
             for b in w.findChildren(QPushButton):
                 self.assertNotIn("&", b.text())
