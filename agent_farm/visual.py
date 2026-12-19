@@ -513,6 +513,16 @@ class MoneyBar(Anim):
              self.locked_short(), self.locked_words()),
         ]
 
+    def shown_segments(self):
+        """The segments that get a card under the bar. A segment
+        at $0 normally earns no card -- except SET ASIDE once a
+        set-aside percent has been chosen: then it stays on the
+        screen at $0.00, the way it shows on Joshua's PC, instead
+        of vanishing until the first win sweeps."""
+        return [x for x in self.segments()
+                if x[2] > 0 or (x[0] == "vault"
+                                and self.m.get("vault_chosen"))]
+
     def summary(self):
         return self.m.get("finished_summary") or {}
 
@@ -540,24 +550,32 @@ class MoneyBar(Anim):
         if self.m.get("vault_sweeps_on"):
             pct = float(self.summary().get("vault_pct") or 25)
             return "sweeps on — %g%% of each win" % pct
+        if self.m.get("vault_chosen"):
+            return "sweeps off — percent is 0"
         return "sweeps off"
 
     def locked_words(self):
         vault = float(self.m.get("vault") or 0)
-        if not vault:
-            return ""
         pct = float(self.summary().get("vault_pct") or 25)
         if self.m.get("vault_sweeps_on"):
             if self.m.get("vault_pct_origin") == "joshua":
-                return ("%s set aside. Sweeps are on: %g%% of each "
-                        "win's profit is set aside. Joshua set that "
-                        "%g%% himself — it is not overall profit."
-                        % (money(vault), pct, pct))
+                who = "Joshua set that %g%% himself" % pct
+            else:
+                who = ("The %g%% was the assistant's default, "
+                       "not a number Joshua picked" % pct)
             return ("%s set aside. Sweeps are on: %g%% of each "
-                    "win's profit is set aside. The %g%% was the "
-                    "assistant's default, not a number Joshua "
-                    "picked — it is not overall profit."
-                    % (money(vault), pct, pct))
+                    "win's profit is set aside. %s — it is not "
+                    "overall profit."
+                    % (money(vault), pct, who))
+        if not vault and not self.m.get("vault_chosen"):
+            return ""
+        if self.m.get("vault_chosen"):
+            # A percent was chosen and it is 0: sweeps off, on
+            # the record -- a different fact from never set up.
+            return ("%s set aside. Sweeps are off: the set-aside "
+                    "percent is set to 0, so no part of a win is "
+                    "set aside. It is not overall profit."
+                    % money(vault))
         return ("%s set aside. Sweeps are off right now — no new "
                 "set-asides until they are turned on. It is not "
                 "overall profit." % money(vault))
@@ -653,7 +671,7 @@ class MoneyBar(Anim):
         chip(p, QRectF(bx - 2, by - 2, bw + 4, bh + 4),
              QColor(3, 10, 9, 255), QColor(140, 220, 195, 90), 11)
         self._boxes = []
-        show = [x for x in self.segments() if x[2] > 0]
+        show = self.shown_segments()
         x = bx
         p.save()
         clip = QPainterPath()

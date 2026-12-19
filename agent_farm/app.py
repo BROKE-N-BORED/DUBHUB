@@ -49,7 +49,8 @@ from .alerts import sync_exit_alerts, urgent_exit_state
 from .watcher import (history_between_polls, phase2_between_polls,
                       polymarket_between_polls)
 from .home_state import get_home_state
-from .money import (change_fake_amount, finished_trade_math,
+from .money import (JOSHUA_VAULT_PCT, change_fake_amount,
+                    ensure_vault_pct, finished_trade_math,
                     start_fake_money, unified_money, vault_status)
 from .visual_data import load_learning, load_live_work, load_visual
 from .visual import (BaseDetail, DetailPanel, EquityChart, GapGauge,
@@ -82,7 +83,8 @@ _HOME_MONEY_KEYS = (
     "started", "worth", "cash", "waiting", "in_trades", "vault",
     "finished", "open_result", "partial_result",
     "reconciliation_problem", "prices_stale", "price_age_seconds",
-    "finished_summary", "vault_sweeps_on", "vault_pct_origin")
+    "finished_summary", "vault_sweeps_on", "vault_pct_origin",
+    "vault_chosen")
 
 
 # -- small helpers -------------------------------------------------------
@@ -887,6 +889,7 @@ def _fallback_state(farm, now):
     return {
         "source": "direct queries (home_state not present)",
         "vault_sweeps_on": vs["sweeps_on"],
+        "vault_chosen": vs["chosen"],
         "vault_pct_origin": vs["pct_origin"],
         "setup": started is not None, "running": running,
         "running_text": running_text, "stopped": stopped,
@@ -1159,6 +1162,7 @@ def _normalise_home_state(farm, data, now):
         # once made Home print "sweeps are off" while sweeps
         # were on (the same dropped-key defect, one level up).
         "vault_sweeps_on": bool(data.get("vault_sweeps_on")),
+        "vault_chosen": bool(data.get("vault_chosen")),
         "vault_pct_origin": ("joshua" if data.get("vault_pct_origin")
                              == "joshua" else "default"),
     }
@@ -1172,6 +1176,13 @@ def load_state(farm, now=None):
     """
     now = time.time() if now is None else now
     state, problem = None, ""
+    try:
+        # Upgrade path: an account started before the set-aside
+        # percent was part of setup gets Joshua's 75% applied
+        # automatically here -- never a prompt, never a choice.
+        ensure_vault_pct(farm)
+    except Exception:
+        pass
     try:
         data = get_home_state(farm, now=now)
         if isinstance(data, dict) and data:
@@ -1602,8 +1613,9 @@ class Window(QMainWindow):
             "fake money only, records and grades everything, and does "
             "file work you give it.\n\n"
             "No real money. No account. No keys.\n\n"
-            "Pick how much fake money to start with. Nothing is picked "
-            "until you click, and that one click starts everything.",
+            "Pick how much fake money to start with. Nothing is "
+            "picked until you click, and that one click starts "
+            "everything.",
             "plainText")
         words.setAlignment(Qt.AlignCenter)
         lay.addWidget(words)
@@ -1637,6 +1649,16 @@ class Window(QMainWindow):
         row.addWidget(restore)
         row.addStretch()
         lay.addLayout(row)
+        aside = _text(
+            "Set-aside: 75% of every win's profit goes into the "
+            "set-aside, where losses can never touch it. Joshua "
+            "set that percent on his Linux PC, and it is set "
+            "automatically when this account starts -- the same "
+            "on Windows, the same everywhere. Change it any time "
+            "later by telling DUBHUB.",
+            "guide")
+        aside.setAlignment(Qt.AlignCenter)
+        lay.addWidget(aside)
         self.first_run_error = _text("", "guide")
         self.first_run_error.setAlignment(Qt.AlignCenter)
         self.first_run_error.hide()
@@ -1651,6 +1673,10 @@ class Window(QMainWindow):
         self.home_body.setVisible(setup)
         if not setup:
             return
+        try:
+            ensure_vault_pct(self.farm)
+        except Exception:
+            pass
         visual = state.get("visual") or {}
         leads = visual.get("leads") or []
         problems = [l for l in leads if l.get("state") == "problem"]
@@ -2808,32 +2834,26 @@ class Window(QMainWindow):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(7)
+        lay.setSpacing(10)
         title = QLabel("Accounts")
         title.setObjectName("title")
         lay.addWidget(title)
-        lay.addWidget(_text(
-            "Every account and wallet DUBHUB knows, in one place. "
-            "Today that is the one paper account every lane spends "
-            "from, plus PredictIt (your account, $0 in it, public "
-            "prices only). Nothing real is connected.", "guide"))
-        frame, inner = _card()
+        frame, inner = _card(margins=(18, 14, 18, 16))
+        inner.setSpacing(9)
         inner.addWidget(_text("Paper account", "cardTitle"))
-        self.accounts_money = _text("", "plainText")
+        self.accounts_money = _text("", "accountMoney")
         inner.addWidget(self.accounts_money, 1)
         lay.addWidget(frame, 3)
-        frame, inner = _card()
-        inner.addWidget(_text("Lanes — their records, and what "
-                              "they watch", "cardTitle"))
-        self.accounts_lanes = _text("", "plainText")
+        frame, inner = _card(margins=(18, 14, 18, 16))
+        inner.setSpacing(9)
+        inner.addWidget(_text("Platform accounts", "cardTitle"))
+        self.accounts_lanes = _text("", "accountMoney")
         inner.addWidget(self.accounts_lanes, 1)
         lay.addWidget(frame, 4)
-        frame, inner = _card()
-        inner.addWidget(_text("Proof — what would unlock real "
-                              "money", "cardTitle"))
-        self.accounts_proof = _text("", "plainText")
-        inner.addWidget(self.accounts_proof, 1)
-        lay.addWidget(frame, 3)
+        # Joshua's rule (2026-12-19): the Accounts tab is for
+        # accounts.  Records, proof and analytics live on the
+        # screens whose job they are -- they do not appear here
+        # in any form, not even behind a toggle.
         self._accounts_cache = (0.0, None)
         return page
 
@@ -2855,19 +2875,10 @@ class Window(QMainWindow):
             self.accounts_money.setText(
                 "The account record could not be read just now.")
             return
-        plain = view.get("plain") or []
-        self.accounts_money.setText(plain[0] if plain else "")
-        self.accounts_lanes.setText("\n".join(plain[1:6]))
-        proof = []
-        for lane in ("kalshi", "polymarket"):
-            text = (view.get("proof") or {}).get(lane)
-            if text:
-                proof.append("%s: %s" % (lane.title(), text))
-        model = (view.get("proof") or {}).get("kalshi_model")
-        if model:
-            proof.append("Kalshi model: %s" % model)
-        proof.extend(plain[6:])
-        self.accounts_proof.setText("\n".join(proof))
+        opening = view.get("opening") or {}
+        self.accounts_money.setText(opening.get("summary") or "")
+        self.accounts_lanes.setText(
+            "\n\n".join(opening.get("blocks") or []))
 
     def _settings_page(self):
         page = QWidget()
@@ -3367,7 +3378,7 @@ class Window(QMainWindow):
 
     # -- first run, amount, stop ---------------------------------------------
 
-    def _start_fake_money(self, amount=None):
+    def _start_fake_money(self, amount=None, vault_pct=None):
         if amount is None:
             try:
                 amount = float(self.first_amount.text().strip()
@@ -3381,10 +3392,13 @@ class Window(QMainWindow):
             self.first_run_error.show()
             self.first_amount.setFocus()
             return False
-        # The one allowance, from money.py. The watcher note below
-        # is the window's own plain report of the same switch.
+        # No set-aside percent is asked here: start_fake_money
+        # sets Joshua's 75% automatically, exactly as on his
+        # Linux PC. An explicit vault_pct from a caller is passed
+        # through unchanged.
         result = start_fake_money(self.farm, amount,
-                                  start_watcher=False)
+                                  start_watcher=False,
+                                  vault_pct=vault_pct)
         if not result.get("ok"):
             return False            # already set up; never overwrite
         self.farm.set_setting("watcher_first_run_note",
@@ -3755,8 +3769,12 @@ class Window(QMainWindow):
         elif any(w in low for w in ("unpause", "resume", "turn on",
                                     "switch on", "start")):
             if not farm.get_setting("dyn_vault_pct"):
-                farm.set_setting("dyn_vault_pct", "25")
-                farm.set_setting("vault_pct_origin", "default")
+                # No percent on record: the percent in force is
+                # Joshua's 75%, recorded as his -- never an
+                # invented 25% "assistant's default".
+                farm.set_setting("dyn_vault_pct",
+                                 "%g" % JOSHUA_VAULT_PCT)
+                farm.set_setting("vault_pct_origin", "joshua")
             farm.set_setting("vault_pct_chosen", "1")
             answer = "Done. " + vault_status(farm)["plain"]
         elif any(w in low for w in ("pause", "turn off", "switch off",

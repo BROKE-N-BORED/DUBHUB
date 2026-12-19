@@ -567,6 +567,9 @@ def get_home_state(source, now=None, activity_limit=12):
                 m and _setting(db, tables, "vault_pct_chosen") == "1"
                 and float(_setting(db, tables, "dyn_vault_pct")
                           or 0) > 0),
+            "vault_chosen": bool(
+                m and _setting(db, tables, "vault_pct_chosen")
+                == "1"),
             "vault_pct_origin": (
                 "joshua" if _setting(db, tables, "vault_pct_origin")
                 == "joshua" else "default"),

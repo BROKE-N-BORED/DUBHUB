@@ -160,6 +160,80 @@ def _proof_lines(farm, now):
     return lines
 
 
+def _usd(value):
+    return "$%.2f" % float(value or 0)
+
+
+def _signed_usd(value):
+    v = float(value or 0)
+    if v > 0:
+        return "+$%.2f" % v
+    if v < 0:
+        return "-$%.2f" % abs(v)
+    return "$0.00"
+
+
+def _record_line(rec):
+    """One lane's finished record in plain words."""
+    if rec is None:
+        return "No record yet."
+    parts = []
+    if rec["finished"]:
+        parts.append("%d finished: %d won, %d lost, net %s, "
+                     "fees %s."
+                     % (rec["finished"], rec["wins"],
+                        rec["losses"], _signed_usd(rec["net"]),
+                        _usd(rec["fees"])))
+    else:
+        parts.append("No finished trades yet.")
+    if rec["open"]:
+        parts.append("%d open, %s in."
+                     % (rec["open"], _usd(rec["open_dollars"])))
+    return " ".join(parts)
+
+
+def opening_view(view):
+    """The Accounts tab's text: accounts and their balances,
+    nothing else (Joshua's rule, 2026-12-19: "The accounts tab
+    is for accounts.").  Each line is an account's name, its
+    total, and its money parts -- cash free, in trades, set
+    aside.  Anything that is not an account or a balance stays
+    off the tab: no explainer text, no finished-trade records
+    or fees (that is the Trades tab's information), no
+    started-with history, no PredictIt note, no proof fits,
+    allocation or governor detail, no watched-market counts.
+    Those records live on the screens whose job they are, and
+    the data behind them is untouched."""
+    paper = view.get("paper")
+    if not paper:
+        return {"summary": "No paper test has been started on "
+                           "this machine yet, so there is no "
+                           "account to show.",
+                "blocks": []}
+    summary = ("Paper account: %s total -- %s cash free, %s in "
+               "trades, %s set aside."
+               % (_usd(paper["worth"]), _usd(paper["cash"]),
+                  _usd(paper["in_trades"]),
+                  _usd(paper["set_aside"])))
+    platforms = view.get("platforms")
+    rows = None
+    if platforms and platforms.get("migrated"):
+        rows = platforms.get("rows")
+    labels = {"kalshi": "Kalshi", "polymarket": "Polymarket",
+              "coins": "Coins",
+              "price_gaps": "Price gaps / complete sets"}
+    blocks = []
+    for key in ("kalshi", "polymarket", "coins", "price_gaps"):
+        if rows and key in rows:
+            d = rows[key]
+            blocks.append("%s: %s total -- %s cash free, %s in "
+                          "trades, %s set aside."
+                          % (labels[key], _usd(d["worth"]),
+                             _usd(d["cash"]), _usd(d["in_trades"]),
+                             _usd(d["vault"])))
+    return {"summary": summary, "blocks": blocks}
+
+
 def accounts_view(farm, now=None):
     """Everything the Accounts screen shows, as data."""
     now = time.time() if now is None else now
@@ -202,7 +276,7 @@ def accounts_view(farm, now=None):
     except Exception:
         alloc_lines = []
     proof = _proof_lines(farm, now)
-    return {
+    view = {
         "now": now,
         "paper": ({"started": uni["started"], "cash": uni["cash"],
                    "in_trades": uni["in_trades"],
@@ -228,6 +302,8 @@ def accounts_view(farm, now=None):
         "plain": _plain(uni, lanes, watched, gov, farm,
                         platforms=platforms,
                         alloc_lines=alloc_lines)}
+    view["opening"] = opening_view(view)
+    return view
 
 
 def _plain(uni, lanes, watched, gov, farm=None, platforms=None,

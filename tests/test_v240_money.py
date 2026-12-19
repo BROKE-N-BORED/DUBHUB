@@ -214,9 +214,15 @@ class AnalystAdjusts(unittest.TestCase):
             "SELECT * FROM allocation_adjustments "
             "WHERE platform='polymarket'"))
 
-    def test_thin_record_changes_nothing(self):
+    def test_flat_record_changes_nothing(self):
+        # A record with no profit and no loss in it indicates no
+        # better value: the growth arithmetic is flat at every
+        # stake and every bound, so the analyst sets nothing.
+        # (There is no minimum-evidence count any more -- a
+        # short PROFITABLE record does move the values, because
+        # its own arithmetic says so; see AnalystSetsToBest.)
         for i in range(5):
-            _pick(self.farm, "kalshi", "settled", 20.0, pnl=3.0,
+            _pick(self.farm, "kalshi", "settled", 20.0, pnl=0.0,
                   outcome_ts=NOW - 50000 + i * 60,
                   created=NOW - 60000 + i * 60)
         out = allocation.AllocationAnalyst(

@@ -255,6 +255,10 @@ COMPARE_EDGES_PCT = (0, 2, 5, 8)
 # Named paper setups. Nothing is pre-picked: these are clear choices
 # with their numbers shown, and the evidence beside them in the app
 # is computed from the history on this computer, never hardcoded.
+# The min_edge_pct / entry_minutes_left in each preset are PRIORS:
+# once a setup is live, the edge analyst (edge.py) owns those two
+# values and moves them from graded evidence; picking a setup by
+# hand re-seeds them and the analyst adopts the new values.
 SETUPS = [
     {"name": "Careful Learner",
      "blurb": "Only trades when the price looks clearly better "
@@ -2048,14 +2052,21 @@ class TradingHive:
         gated by Ask-me-first/auto-kill selection. STOP/KILL is
         manual/emergency only and lives in kill_trade_by_joshua."""
         kind = kind or trade_type
-        permission = self.exit_permission(trade, lane, kind)
-        return dict(permission, action="exit", approval_id=None,
-                    approval_created=False, approval_changed=False,
-                    first_requested_ts=None, fallback=None,
-                    planned_sell=True,
-                    text="Planned sell: this trade's own plan says "
-                         "sell, so it sells automatically in paper. "
-                         "This is not a manual or emergency kill.")
+        # The sell path reads NO permission record at all (sweep,
+        # 2026-12-19): the old Ask-me-first/auto-kill table cannot
+        # gate, delay or even describe a planned sell. The fields
+        # below stay only so pick records keep their shape; their
+        # values state the fact, not a permission that was read.
+        return {"permission": "planned_sell", "label": "Planned sell",
+                "selected": False, "source": "the trade's own plan",
+                "key": None, "auto": True,
+                "action": "exit", "approval_id": None,
+                "approval_created": False, "approval_changed": False,
+                "first_requested_ts": None, "fallback": None,
+                "planned_sell": True,
+                "text": "Planned sell: this trade's own plan says "
+                        "sell, so it sells automatically in paper. "
+                        "This is not a manual or emergency kill."}
 
     def kill_trade_by_joshua(self, trade, *, now=None,
                              by_joshua=False):

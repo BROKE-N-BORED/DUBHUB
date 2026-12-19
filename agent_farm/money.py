@@ -680,10 +680,13 @@ def vault_status(farm, platform=None):
     Joshua falsely: sweeps on/off, the percent, where the percent
     came from, and the dollars locked.  The percent's origin is
     tracked honestly in ``vault_pct_origin``: it reads "joshua"
-    only after a set-percent command from Joshua runs; anything
-    else (including no flag at all, as on installs from before
-    the flag existed) is the assistant's untouched default.
-    Locked history is neither released nor rewritten.
+    for the percent Joshua set himself -- 75%, set on his Linux
+    PC on 2026-12-18 and carried into every install of this one
+    program (the Windows edition is the same program) at setup
+    and on the upgrade path -- and anything else (including no
+    flag at all, as on installs from before the flag existed)
+    is the assistant's untouched default.  Locked history is
+    neither released nor rewritten.
 
     With ``platform`` (v2.4.0), the same facts scoped to that
     platform's own account: its own percent when one was set for
@@ -716,15 +719,16 @@ def vault_status(farm, platform=None):
                  % (platform, locked))}
     chosen = farm.get_setting("vault_pct_chosen", "") == "1"
     raw = _num(farm.get_setting("dyn_vault_pct", ""))
-    origin = ("joshua" if farm.get_setting("vault_pct_origin", "")
-              == "joshua" else "default")
+    raw_origin = farm.get_setting("vault_pct_origin", "")
+    origin = raw_origin if raw_origin == "joshua" else "default"
     locked = 0.0
     try:
         m = unified_money(farm.db)
         locked = float((m or {}).get("vault") or 0.0)
     except Exception:
         pass
-    if chosen and raw is not None:
+    off_by_choice = bool(chosen and raw is not None and raw == 0)
+    if chosen and raw is not None and raw > 0:
         if origin == "joshua":
             plain = ("Set-aside sweeps are on: %.4g%% of each "
                      "win's profit. Joshua set that percent "
@@ -735,6 +739,11 @@ def vault_status(farm, platform=None):
                      "win's profit. That percent was the "
                      "assistant's default, not picked by Joshua; "
                      "it changes whenever he says a number." % raw)
+    elif off_by_choice:
+        plain = ("Set-aside sweeps are off: the set-aside "
+                 "percent is set to 0, so no part of a win goes "
+                 "to the set-aside. $%.2f already set aside "
+                 "stays set aside." % locked)
     else:
         plain = ("Set-aside sweeps are off. $%.2f already set "
                  "aside stays set aside." % locked)
@@ -742,6 +751,7 @@ def vault_status(farm, platform=None):
             "effective_pct": raw if chosen and raw is not None else 0.0,
             "locked_dollars": round(locked, 6),
             "sweeps_on": bool(chosen and raw),
+            "off_by_choice": off_by_choice,
             "pct_origin": origin, "plain": plain}
 
 
@@ -760,6 +770,83 @@ def chosen_vault_pct(farm, platform=None):
     if farm.get_setting("vault_pct_chosen", "") != "1":
         return 0.0
     return _num(farm.get_setting("dyn_vault_pct", "")) or 0.0
+
+
+def choose_vault_pct(farm, pct, origin="joshua"):
+    """Record a set-aside percent as a choice that was made.
+
+    Writes the same three keys the coordinator set-aside
+    commands write -- the percent, the chosen flag, and where
+    the percent came from -- so a percent picked during account
+    setup counts exactly like one given later.  0 is a real
+    choice: sweeps off, on the record, never a silent absence.
+    The default origin is "joshua": the percent in force is the
+    one Joshua set (75%).
+    """
+    pct = _num(pct)
+    if pct is None or not 0 <= pct <= 100:
+        return {"ok": False,
+                "reason": "Nothing changed. The set-aside percent "
+                          "must be from 0 to 100."}
+    farm.set_setting("dyn_vault_pct", "%g" % pct)
+    farm.set_setting("vault_pct_chosen", "1")
+    farm.set_setting("vault_pct_origin", origin or "joshua")
+    return {"ok": True, "pct": pct,
+            "reason": vault_status(farm)["plain"]}
+
+
+# The set-aside percent in force, everywhere: the 75% Joshua
+# set on his Linux PC on 2026-12-18. The Windows edition is an
+# identical twin of the Linux edition -- same program, same
+# settings -- so every install runs at 75% unless Joshua (or
+# the person running that install) later gives a new number
+# through the existing controls.
+JOSHUA_VAULT_PCT = 75.0
+
+
+def vault_setup_needed(farm):
+    """True when a fake-money test is running but no set-aside
+    percent has ever been chosen on this install.
+
+    That state is the fresh-install defect: the sweep gate stays
+    shut, wins sweep $0.00, and Home shows no set-aside at all.
+    It is never a question for the user: ensure_vault_pct()
+    closes it automatically with Joshua's 75%.
+
+    Never-chosen means NOTHING is on record -- no percent, no
+    origin. A percent on record with the chosen flag off is a
+    pause (his 'pause set aside' clears the flag and keeps the
+    percent), and the upgrade path must never silently undo
+    his pause by re-applying 75% over it.
+    """
+    if farm.get_setting("vault_pct_chosen", "") == "1":
+        return False
+    if farm.get_setting("dyn_vault_pct", "") not in ("", None) \
+            or farm.get_setting("vault_pct_origin", ""):
+        return False
+    try:
+        return farm.trading.picks.summary()["allowance"] is not None
+    except Exception:
+        return False
+
+
+def ensure_vault_pct(farm):
+    """Apply Joshua's 75% to an install that never chose a
+    percent (the upgrade path for installs started before the
+    percent was part of setup, e.g. Fauve's laptop).
+
+    Writes ONLY the three set-aside keys -- dyn_vault_pct=75,
+    vault_pct_chosen=1, vault_pct_origin=joshua -- exactly the
+    settings on Joshua's Linux PC. Amount, trades and every
+    other record are untouched. Returns True when it applied
+    the percent, False when a percent was already chosen or no
+    account has been started.
+    """
+    if not vault_setup_needed(farm):
+        return False
+    result = choose_vault_pct(farm, JOSHUA_VAULT_PCT,
+                              origin="joshua")
+    return bool(result.get("ok"))
 
 
 def unified_money(db, now=None):
@@ -1105,28 +1192,39 @@ def cash_available(db, platform=None):
     return None if money is None else max(0.0, money["cash"])
 
 
-def start_fake_money(farm, amount, start_watcher=True, now=None):
+def start_fake_money(farm, amount, start_watcher=True, now=None,
+                     vault_pct=None):
     """The one first-run click, backend only.
 
-    The amount is the only choice. Nothing is saved or preselected
-    before it; every number below is a code-set dynamic default
-    (percentage limits that follow the amount, planned sells on,
-    fees from each place's own schedule), not a form. Kalshi,
-    coins, Polymarket, price gaps, records and the background
-    watcher all turn on from this one allowance -- no separate
-    coin or price-gap cash is created. An already-started test is
-    never overwritten.
+    The only choice is the amount. The set-aside percent is not
+    asked: it is set automatically at setup to Joshua's 75% --
+    the percent he set on his Linux PC on 2026-12-18, recorded
+    with ``vault_pct_origin`` "joshua", exactly as on that PC --
+    so sweeps are never silently absent on a started account.
+    (A caller may still pass an explicit percent, which is then
+    recorded the same way.) Every other number below is a
+    code-set dynamic default (percentage limits that follow the
+    amount, planned sells on, fees from each place's own
+    schedule), not a form. Kalshi, coins, Polymarket, price gaps,
+    records and the background watcher all turn on from this one
+    allowance -- no separate coin or price-gap cash is created.
+    An already-started test is never overwritten.
     """
     now = time.time() if now is None else now
     amount = _num(amount)
     if not amount or not 0 < amount <= 1000000:
         return {"ok": False, "reason": "Nothing started. The fake "
                 "amount must be above 0."}
+    if vault_pct is None:
+        vault_pct = JOSHUA_VAULT_PCT
+    vault_pct = _num(vault_pct)
+    if vault_pct is None or not 0 <= vault_pct <= 100:
+        return {"ok": False, "reason": "Nothing started. The "
+                "set-aside percent must be from 0 to 100."}
     picks = farm.trading.picks
     if picks.summary()["allowance"] is not None:
         return {"ok": False, "reason": "A fake-money test is "
                 "already running; its money was not overwritten."}
-    farm.set_setting("dyn_dynamic_bounds", "1")
     picks.save_settings({"allowance": "%g" % amount})
     picks.set_enabled(True)
     spot = farm.spot
@@ -1160,6 +1258,10 @@ def start_fake_money(farm, amount, start_watcher=True, now=None):
         # the allocation analyst's share weights take over from
         # evidence as it accumulates.
         platform_record = migrate_platform_money(farm.db, now=now)
+    # The set-aside percent is part of starting the account:
+    # Joshua's 75%, recorded with origin "joshua" exactly as on
+    # his Linux PC, unless a caller passed an explicit percent.
+    choose_vault_pct(farm, vault_pct, origin="joshua")
     watcher = None
     if start_watcher:
         try:
@@ -1167,13 +1269,19 @@ def start_fake_money(farm, amount, start_watcher=True, now=None):
             watcher = watcher_mod.set_watcher(farm, True)
         except Exception as e:
             watcher = {"ok": False, "text": str(e)}
+    reason = ("Started with $%.2f fake money. Kalshi, coins, "
+              "Polymarket and price gaps all work from that "
+              "one amount; planned sells are automatic."
+              % amount)
+    reason += (" Set-aside is set up: %g%% of each win's "
+               "profit goes to the set-aside, where losses "
+               "can't touch it." % vault_pct if vault_pct > 0
+               else " The set-aside percent is set to 0, so "
+               "sweeps are off.")
     return {"ok": True, "amount": amount, "watcher": watcher,
             "migration": record, "platform_migration":
-            platform_record,
-            "reason": ("Started with $%.2f fake money. Kalshi, coins, "
-                       "Polymarket and price gaps all work from that "
-                       "one amount; planned sells are automatic."
-                       % amount)}
+            platform_record, "vault_pct": vault_pct,
+            "reason": reason}
 
 
 def platform_of_lane(lane):

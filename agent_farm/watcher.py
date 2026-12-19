@@ -154,6 +154,15 @@ OPEN_CHECK_RESERVE_SECONDS = 12.0
 # else.
 POLYMARKET_MIN_LEFT_SECONDS = 20.0
 POLYMARKET_RESERVE_SECONDS = 8.0
+# The guaranteed turn: when a due lane was crowded out of the
+# minute tail above (a heavy minute left less than the minimum
+# still in hand), the watcher loop itself offers it one run with
+# this much room outright -- see polymarket_guaranteed_turn. This
+# changes when the lane is offered, never what it may spend: the
+# lane's deadline is this window minus the same reserve, and its
+# pacing, request budget and timed pause decide the rest, exactly
+# as they do for a tail run.
+POLYMARKET_GUARANTEED_SECONDS = 50.0
 PROC_ROOT = Path("/proc")
 _systemd_cache = None
 
@@ -1317,6 +1326,44 @@ def polymarket_between_polls(farm, seconds_left, now=None, lane=None):
                         % (type(e).__name__, e)}
 
 
+def polymarket_guaranteed_turn(farm, now=None, lane=None):
+    """The Polymarket lane's guaranteed turn, owed by the watcher
+    loop itself when the minute tail could not afford it.
+
+    The tail offers the lane only a quiet slot with at least
+    POLYMARKET_MIN_LEFT_SECONDS of the minute still in hand, so on
+    a slow network -- the minute check eating the whole minute,
+    every minute -- a due lane silently never runs: live on XP
+    2026-12-19 it made zero attempts in over three hours while
+    due() said due the whole time. This is the loop making good on
+    the turn instead: when the lane is due and not stopped, it is
+    offered one run with POLYMARKET_GUARANTEED_SECONDS of room
+    outright, so a slow minute can delay its start but never skip
+    it for hours. The offer itself spends nothing and changes no
+    manners: due() already refuses while the lane's own timed
+    pause lasts, a stopped lane (Emergency Stop, or the lane's
+    own switch off) is not offered at all, and the run is
+    polymarket_between_polls under the same deadline, budget and
+    busy-yield rules as a tail run. Returns the lane result, or
+    None when no turn was owed. Never raises."""
+    now = time.time() if now is None else now
+    try:
+        if lane is None:
+            if __package__:
+                from .polymarket import PolymarketLane
+            else:
+                sys.path.insert(
+                    0, str(Path(__file__).resolve().parent.parent))
+                from agent_farm.polymarket import PolymarketLane
+            lane = PolymarketLane(farm)
+        if lane._stopped() or not lane.due(now):
+            return None
+    except Exception:
+        return None
+    return polymarket_between_polls(
+        farm, POLYMARKET_GUARANTEED_SECONDS, now=now, lane=lane)
+
+
 def phase2_between_polls(farm, seconds_left, now=None):
     """One maker-lane + cross-platform pass, if this minute can
     afford it.
@@ -1551,11 +1598,26 @@ def run_watcher(data_dir=None, once=False, *, interval=POLL_SECONDS, farm=None,
             # pending/open, never after a skipped check (another
             # process has this minute), then +20s/+40s open slots
             # anchored to the minute start. See _subminute_tail.
-            _subminute_tail(
+            tail = _subminute_tail(
                 farm, started, due, clock,
                 sleeper or stop.wait, stop, history=history,
                 can_history=bool(last["polled"]
                                  and not last.get("skipped")))
+            if history and not stop.is_set() \
+                    and last["polled"] and not last.get("skipped") \
+                    and not (tail or {}).get("polymarket"):
+                # The tail never offered the Polymarket lane this
+                # minute -- a heavy check left it too little room.
+                # If the lane is due, the loop owes it its
+                # guaranteed turn before the next minute, so slow
+                # minutes delay it but can never starve it. A lane
+                # the tail did offer (ran, yielded, or errored)
+                # got its turn and is not offered twice.
+                turn = polymarket_guaranteed_turn(farm, now=clock())
+                if turn and (turn.get("requests")
+                             or turn.get("error")):
+                    print("DUBHUB polymarket: %s"
+                          % turn.get("text", ""), flush=True)
         return {"ran": True, "cycles": cycles, "last": last}
     finally:
         records_stop.set()

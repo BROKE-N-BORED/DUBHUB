@@ -21,7 +21,7 @@ AMBER = QColor(255, 190, 84)
 RED = QColor(255, 110, 96)
 
 STYLE = """
-QWidget { background:transparent; color:#eef4e7; font-size:13px; }
+QWidget { background:transparent; color:#eef4e7; font-size:16px; }
 QMainWindow, QSplitter, QTabWidget, QTabWidget::pane, QStatusBar {
   background:transparent; border:0; }
 QSplitter::handle { background:transparent; width:10px; }
@@ -110,7 +110,7 @@ QListWidget::item:selected { background:rgba(38,140,124,185); color:#ffffff; }
 QComboBox::drop-down { border:0; width:22px; }
 QComboBox QAbstractItemView { background:#0c1a17; color:#eef4e7;
   selection-background-color:#175e54; }
-QLabel#title { font-size:19px; font-weight:bold; color:#f2f7e9; }
+QLabel#title { font-size:24px; font-weight:bold; color:#f2f7e9; }
 QLabel#wordmark { font-size:21px; font-weight:bold; color:#f5f9ec; }
 QLabel#hint { color:#b9cbb6; }
 QLabel#activity { color:#a9e8cf; padding-right:10px; }
@@ -133,13 +133,14 @@ QFrame#next {
     stop:0 rgba(34,36,22,244), stop:0.5 rgba(14,28,24,244),
     stop:1 rgba(7,20,18,248));
   border:1px solid rgba(255,207,125,165); border-radius:14px; }
-QLabel#cardTitle { font-size:15px; font-weight:bold; color:#f2f7e9; }
+QLabel#cardTitle { font-size:20px; font-weight:bold; color:#f2f7e9; }
 QLabel#guide { color:#d8e8d2; }
 QLabel#evidence { color:#a9e8cf; }
 QLabel#plainBig { font-size:30px; font-weight:bold; color:#f5f9ec; }
 QLabel#plainNumber { font-size:24px; font-weight:bold; color:#f5f9ec; }
-QLabel#plainLabel { font-size:13px; font-weight:bold; color:#a9e8cf; }
-QLabel#plainText { font-size:16px; color:#e6f0df; }
+QLabel#plainLabel { font-size:15px; font-weight:bold; color:#a9e8cf; }
+QLabel#plainText { font-size:19px; color:#e6f0df; }
+QLabel#accountMoney { font-size:27px; font-weight:bold; color:#f5f9ec; }
 QScrollArea { background:transparent; border:0; }
 QScrollArea > QWidget > QWidget { background:transparent; }
 QProgressBar { background:rgba(4,14,15,190); color:#eef4e7;

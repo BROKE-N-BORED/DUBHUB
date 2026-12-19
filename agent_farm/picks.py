@@ -42,8 +42,15 @@ ROLES = ("Coordinator", "Eyes/Data", "Data Check", "Scanner",
          "Exit Manager", "Paper Execution", "Grader",
          "Memory/Dreaming")
 MAIN_RULE = "Dynamic swarm"   # judged every poll, no fixed minute
-DATA_MAX_AGE = 90             # seconds; older prices are not judged
-DATA_MAX_APART = 30           # spot and book must be near-simultaneous
+# Honesty bounds, derived from the lane's own poll cadence (the
+# same cadence + drift the priority recheck uses in trading.py):
+# a price may be one full poll cycle old plus the half-cycle of
+# drift a crowded minute is allowed, and the spot and the book
+# must sit inside that same half-cycle drift of each other.
+# They are stated from POLL_SECONDS so they move with the
+# cadence itself instead of standing as separate numbers.
+DATA_MAX_AGE = POLL_SECONDS + POLL_SECONDS // 2   # 90 at a 60s poll
+DATA_MAX_APART = POLL_SECONDS // 2                # 30 at a 60s poll
 # The real order book is the truth, not the shown quote. Live
 # evidence (62 refused picks read back 2026-12-15): the quote in
 # Kalshi's markets reply lagged the book fetched seconds later by
@@ -81,9 +88,10 @@ EVALUATE_BUDGET_SECONDS = 20.0
 MINUTE_JUDGE_DEADLINE_SECONDS = 54.0
 # A visible 'judging' row can no longer be work in progress: a batch
 # is one transaction, invisible until it commits whole. What is
-# visible is legacy or crashed work, and 90 seconds is past the
-# minute kill plus margin, so no live check is ever cut off by it.
-JUDGING_STALE_SECONDS = 90
+# visible is legacy or crashed work, and one poll cycle plus the
+# half-cycle drift is past the minute kill plus margin, so no live
+# check is ever cut off by it.
+JUDGING_STALE_SECONDS = POLL_SECONDS + DATA_MAX_APART
 KELLY_FRACTION = 0.5      # half Kelly on a conservative chance.
 # 2026-12-16: quarter Kelly, an evidence shrink, proof, timing and
 # a distrust cut compounded under a hidden $30 binary budget and
@@ -121,8 +129,10 @@ COIN_EDGE_BAR_FLOOR = 0.0015
 # model is actually asking for is under 24 hours. Open trades
 # keep the plan they were opened under, always.
 BINARY_ENTRY_MAX_SECONDS = 24 * 3600
-COIN_SETUP_MOVE_SHARE = 0.75   # ATR is a range, not a direction
-COIN_STOP_ATR = 1.5            # pullback stop, timeframe ATRs
+COIN_SETUP_MOVE_SHARE = 0.75   # PRIOR (ATR is a range, not a
+# direction): the edge analyst (edge.py) owns the live share now.
+COIN_STOP_ATR = 1.5            # PRIOR: pullback stop, timeframe
+# ATRs -- likewise owned and moved by the edge analyst.
 
 
 def market_shrunk_probability(calibrated, market_price, evidence_n=0,
@@ -232,7 +242,8 @@ def speed_label(seconds):
 
 
 def coin_horizon_plan(timeframe_seconds, atr_pct, cost_fraction,
-                      atr_seconds=3600, max_seconds=None):
+                      atr_seconds=3600, max_seconds=None,
+                      setup_share=None, stop_atr=None):
     """Time, goal and stop for one NEW coin campaign, together.
 
     The clock is the signal's own, never a 1-2 day default:
@@ -275,7 +286,14 @@ def coin_horizon_plan(timeframe_seconds, atr_pct, cost_fraction,
         return None
     costs = float(cost_fraction) * 100.0
     typical = float(atr_pct) * math.sqrt(horizon / float(atr_seconds))
-    setup = COIN_SETUP_MOVE_SHARE * typical
+    # The share of the typical move a setup must promise, and the
+    # stop's ATR multiple, are learned values owned by the edge
+    # analyst (edge.py); the constants are their PRIORS, used when
+    # the caller passes nothing.
+    share = COIN_SETUP_MOVE_SHARE if setup_share is None \
+        else float(setup_share)
+    stop = COIN_STOP_ATR if stop_atr is None else float(stop_atr)
+    setup = share * typical
     atr_tf = float(atr_pct) * math.sqrt(tf / float(atr_seconds))
     return {"bars": bars, "horizon_seconds": horizon,
             "days": round(horizon / 86400.0, 6),
@@ -284,9 +302,9 @@ def coin_horizon_plan(timeframe_seconds, atr_pct, cost_fraction,
             "cost_pct": round(costs, 6),
             "atr_timeframe_pct": round(atr_tf, 6),
             "goal_pct": round(setup - costs, 6),
-            "drawdown_pct": round(costs + COIN_STOP_ATR * atr_tf, 6),
-            "setup_move_share": COIN_SETUP_MOVE_SHARE,
-            "stop_atr": COIN_STOP_ATR}
+            "drawdown_pct": round(costs + stop * atr_tf, 6),
+            "setup_move_share": share,
+            "stop_atr": stop}
 
 
 def binary_entry_error(seconds_left):
@@ -4715,6 +4733,11 @@ class PickChain:
         spot.convert_grid_positions(now)
         self.release_unfilled_coins(now)
         cfg, limits = spot.settings(), self.effective_limits()
+        # The coin gates are learned values owned by the edge
+        # analyst (edge.py); the literals they replace are priors.
+        from . import edge as _edge
+        coin_gates = _edge.params_for(self.farm, "coins", "spot",
+                                      create=False)
         busy = {r["symbol"] for r in self._open() if r["lane"] == "coins"}
         busy |= {c["product"] for c in spot.campaigns()
                  if c["state"] != "CLOSED"}
@@ -4795,7 +4818,8 @@ class PickChain:
             backtest_factor = (max(0.5, 1.0 + 5.0 * backtest_return)
                                if backtest_return is not None
                                and backtest_return < 0 else 1.0)
-            allowance = round((r.get("volume_usd") or 0) * 0.001, 2)
+            allowance = round((r.get("volume_usd") or 0)
+                              * coin_gates["size_volume_share"], 2)
             drawdown = cfg.get("drawdown_pct")
             evidence = self._strategy_evidence(
                 r["product"], cfg, limits.get("allowance") or 1000.0, r)
@@ -4819,7 +4843,9 @@ class PickChain:
                 atr_seconds=r.get("atr_seconds") or 3600,
                 max_seconds=(cfg.get("days") * 86400
                              if not dynamic and cfg.get("days")
-                             else None)) if strategy else None
+                             else None),
+                setup_share=coin_gates["setup_move_share"],
+                stop_atr=coin_gates["stop_atr"]) if strategy else None
             if horizon:
                 edge = horizon["setup_move_pct"] / 100.0 - costs
                 goal_pct = round(horizon["goal_pct"], 2)
@@ -4963,7 +4989,8 @@ class PickChain:
                 % allowance,
                 "liquidity_refusal": "No traded volume to base a size "
                 "allowance on, or the spread is too wide.",
-                "spread": (r.get("spread_pct") or 0) / 100, "max_spread": 0.005,
+                "spread": (r.get("spread_pct") or 0) / 100,
+                "max_spread": coin_gates["candidate_max_spread"],
                 "age_seconds": max(0.0, now - r["ts"]), "max_age": 600,
                 "quote_ts": r["ts"],
                 "data_check_reason": "Scan is fresh; judged on its "

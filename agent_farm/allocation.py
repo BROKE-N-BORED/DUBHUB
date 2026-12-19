@@ -42,6 +42,33 @@ rule: analyzers only analyze). It reads the platform's settled
 record and the governor's metrics, and writes parameter
 adjustments. It is run by the history/records crew's pass, the
 same crew that runs the learning cycle -- never by a picker.
+
+HOW THE ANALYST SETS A VALUE
+----------------------------
+The ranges and the step cap this module used to carry are
+gone, on the same ruling that took them out of the edge
+analyst: a governing value is a worker's decision from the
+record, set to whatever the data says is best -- not a nudge
+inside a range somebody wrote at build time. The analyst
+reads the platform's FULL settled record and computes each
+value directly:
+
+* the Kelly fraction is the stake multiplier whose growth on
+  the record's own per-pick returns (profit per dollar
+  staked, after fees) is highest;
+* the per-trade bound is the bound under which replaying the
+  record trade by trade, each stake capped at that share of
+  the platform's worth at the time, would have compounded
+  fastest; the event-group bound is the same replay over the
+  record's groups;
+* the share weights divide each platform's best average
+  growth per trade by the mean across platforms.
+
+A value moves only when the record's own arithmetic says a
+different value compounds better than the one in force --
+never by a step, never toward a range edge. The PRIORS below
+are just starting values for a platform with no record yet;
+the analyst replaces them as soon as the record speaks.
 """
 import json
 import math
@@ -67,17 +94,12 @@ PRIOR_MAX_RISK_FRACTION = 0.05    # was governor.PER_TRADE_CAP
 PRIOR_GROUP_FRACTION = 0.10       # was governor.EVENT_GROUP_CAP
 PRIOR_SHARE_WEIGHT = 1.0
 
-# The learned ranges the analyst may move a parameter inside.
-# They are the guardrails of the learning itself (a parameter
-# cannot be learned to zero or to the whole account in one
-# step), stated here once, in the open.
-FRACTION_MIN, FRACTION_MAX = 0.05, 0.35
-MAX_RISK_MIN, MAX_RISK_MAX = 0.02, 0.20
-GROUP_MIN, GROUP_MAX = 0.04, 0.30
-SHARE_MIN, SHARE_MAX = 0.5, 2.0
-MAX_STEP = 0.10            # biggest relative move per review
-MIN_NEW_SETTLED = 20       # outcomes before sizing learns
-MIN_SHARE_SETTLED = 10     # outcomes before share weights learn
+# There are no analyst ranges, no step cap and no minimum
+# evidence counts here any more: the analyst sets each value
+# to the best the platform's own record indicates (see the
+# module notes). The only number left is the review throttle
+# -- a cadence for how often the records pass runs, not a
+# governing value.
 REVIEW_THROTTLE = 600      # seconds between analyst passes
 
 SCHEMA = """
@@ -107,10 +129,6 @@ def _num(v):
         return out if math.isfinite(out) else None
     except (TypeError, ValueError):
         return None
-
-
-def _clamp(v, lo, hi):
-    return max(lo, min(hi, float(v)))
 
 
 def _seed_fraction(farm, platform, now):
@@ -302,12 +320,122 @@ def _outcome_stats(rows):
             "fee_drag": round(fees / cost, 6) if cost > 0 else None}
 
 
+def _pick_cost(row):
+    """The money one settled pick used, counted exactly the
+    way _outcome_stats counts it: fill cost plus entry fee
+    when a fill is saved, else the committed dollars."""
+    filled = float(row.get("filled") or 0)
+    if filled and row.get("avg_price") is not None:
+        return filled * float(row["avg_price"]) \
+            + float(row.get("fee") or 0)
+    return float(row.get("dollars") or 0)
+
+
+def _pick_returns(rows):
+    """Per-pick profit per dollar staked (after fees), oldest
+    first -- the record the Kelly fraction is computed from."""
+    out = []
+    for r in rows:
+        cost = _pick_cost(r)
+        if cost > 0:
+            out.append(float(r.get("pnl") or 0) / cost)
+    return out
+
+
+def _growth_optimal_multiplier(returns):
+    """The stake multiplier m in [0, 1] whose compounded
+    growth sum(log(1 + m * r)) over these per-dollar returns
+    is highest -- the growth-optimal (Kelly) multiplier of
+    the record itself. Returns None when the record carries
+    no signal (no returns, or growth is flat in m, as with
+    all-zero returns)."""
+    if not returns:
+        return None
+    worst = min(returns)
+    hi = 1.0
+    if worst < 0:
+        hi = min(hi, (1.0 / -worst) * (1.0 - 1e-9))
+
+    def growth(m):
+        total = 0.0
+        for r in returns:
+            term = 1.0 + m * r
+            if term <= 0:
+                return float("-inf")
+            total += math.log(term)
+        return total
+
+    if hi <= 0:
+        return None
+    lo = 0.0
+    gr = (math.sqrt(5.0) - 1.0) / 2.0
+    c = hi - gr * (hi - lo)
+    d = lo + gr * (hi - lo)
+    for _ in range(200):
+        if hi - lo < 1e-12:
+            break
+        if growth(c) < growth(d):
+            lo = c
+        else:
+            hi = d
+        c = hi - gr * (hi - lo)
+        d = lo + gr * (hi - lo)
+    best = (lo + hi) / 2.0
+    if growth(best) <= growth(0.0) + 1e-12:
+        return None
+    return best
+
+
+def _bound_growth(trades, bound):
+    """Compounded log growth of replaying trades under a
+    per-trade bound: each trade's stake is capped at bound x
+    the worth standing before it, and its result scales by
+    the capped share. trades: [(pnl, cost, worth_before)]."""
+    total = 0.0
+    for pnl, cost, worth in trades:
+        if cost <= 0 or worth <= 0:
+            continue
+        cap = bound * worth
+        scaled = pnl if cost <= cap else pnl * (cap / cost)
+        term = 1.0 + scaled / worth
+        if term <= 0:
+            return float("-inf")
+        total += math.log(term)
+    return total
+
+
+def _best_bound(trades, current):
+    """The per-trade bound whose cap on this record would have
+    compounded fastest, or None when the record cannot
+    distinguish a better one (the bound in force already
+    achieves the best compounding the replay finds). The grid
+    is numerical resolution for the search, not a range the
+    value is confined to: the answer is whichever bound the
+    replay itself scores highest, and a bound already there
+    is left exactly where it is."""
+    if not trades:
+        return None
+    best_v = float("-inf")
+    best_b = None
+    for i in range(401):
+        b = 10 ** (-4.0 + 4.0 * i / 400.0)
+        v = _bound_growth(trades, b)
+        if v > best_v:
+            best_v = v
+            best_b = b
+    if best_b is None or best_v == float("-inf"):
+        return None
+    if _bound_growth(trades, current) >= best_v - 1e-12:
+        return None
+    return round(best_b, 6)
+
+
 class AllocationAnalyst:
     """One platform's allocation analyst. ANALYZES ONLY: it
     reads the platform's settled allocation outcomes (what size
-    was chosen, what came back after fees) and the governor's
-    metrics, and adjusts the platform's sizing parameters
-    within their learned ranges. Every adjustment is recorded
+    was chosen, what came back after fees) and sets the
+    platform's sizing parameters to the values that record
+    itself indicates are best. Every adjustment is recorded
     with before/after values and the evidence behind it. It
     never picks, never sizes a live pick, and never touches
     another platform's parameters."""
@@ -337,90 +465,114 @@ class AllocationAnalyst:
         now = time.time() if now is None else now
         farm = self.farm
         params = params_for(farm, self.platform, now)
-        last = farm.one("SELECT MAX(ts) ts FROM allocation_reviews "
-                        "WHERE platform=?", (self.platform,))
-        since = float((last or {}).get("ts") or 0.0)
-        rows = _settled_since(farm, self.platform, since)
+        rows = _settled_since(farm, self.platform, 0.0)
         stats = _outcome_stats(rows)
+        returns = _pick_returns(rows)
         adjustments = []
-        evidence = {"platform": self.platform, "since": since,
-                    "new_settled": stats,
+        evidence = {"platform": self.platform,
+                    "settled": stats,
                     "params_before": {k: params[k] for k in (
                         "kelly_fraction", "max_risk_fraction",
                         "group_fraction", "share_weight")}}
-        if stats["n"] >= MIN_NEW_SETTLED \
-                and stats["ret_on_cost"] is not None:
-            prior = _seed_fraction(farm, self.platform, now)
-            ret = stats["ret_on_cost"]
-            factor = 1.0 + (MAX_STEP if ret > 0.02 else
-                            -MAX_STEP if ret < -0.02 else 0.0)
-            target = _clamp(0.75 * params["kelly_fraction"] * factor
-                            + 0.25 * prior,
-                            FRACTION_MIN, FRACTION_MAX)
-            step_cap = params["kelly_fraction"] * MAX_STEP
-            new = params["kelly_fraction"] + _clamp(
-                target - params["kelly_fraction"],
-                -step_cap, step_cap)
-            new = round(_clamp(new, FRACTION_MIN, FRACTION_MAX), 6)
-            if abs(new - params["kelly_fraction"]) >= 0.002:
+        # Kelly fraction: the growth-optimal multiplier of the
+        # record's own per-pick returns, set directly. It moves
+        # only when that multiplier compounds better on the
+        # record than the fraction in force.
+        best_kelly = _growth_optimal_multiplier(returns)
+        if best_kelly is not None:
+            def _growth_at(m):
+                total = 0.0
+                for r in returns:
+                    term = 1.0 + m * r
+                    if term <= 0:
+                        return float("-inf")
+                    total += math.log(term)
+                return total
+            if _growth_at(best_kelly) > _growth_at(
+                    float(params["kelly_fraction"])) + 1e-12:
+                new = round(best_kelly, 6)
                 adjustments.append(self._adjust(
                     "kelly_fraction", params["kelly_fraction"], new,
                     evidence,
-                    "%s allocation review: %d new settled picks "
-                    "returned %+.2f%% on the money they used after "
-                    "fees, so its Kelly fraction moves %.3f -> "
-                    "%.3f (the governor's skill prior is %.3f; the "
-                    "learned range is %.2f-%.2f)."
+                    "%s allocation review: across its %d settled "
+                    "picks (net $%+.2f on $%.2f used after fees), "
+                    "the stake multiplier that compounds fastest "
+                    "on its own record is %.3f, so its Kelly "
+                    "fraction is set %.3f -> %.3f."
                     % (self.platform.capitalize(), stats["n"],
-                       100 * ret, params["kelly_fraction"], new,
-                       prior, FRACTION_MIN, FRACTION_MAX), now))
+                       stats["net"], stats["cost"],
+                       best_kelly, params["kelly_fraction"], new),
+                    now))
                 params = dict(params, kelly_fraction=new)
-            drag = stats["fee_drag"]
-            if drag is not None:
-                new_risk = params["max_risk_fraction"]
-                if drag > 0.08 and stats["net"] < 0:
-                    new_risk = params["max_risk_fraction"] * 0.95
-                elif drag < 0.03 and stats["net"] > 0:
-                    new_risk = params["max_risk_fraction"] * 1.05
-                new_risk = round(_clamp(new_risk, MAX_RISK_MIN,
-                                        MAX_RISK_MAX), 6)
-                if abs(new_risk - params["max_risk_fraction"]) \
-                        >= 0.001:
-                    adjustments.append(self._adjust(
-                        "max_risk_fraction",
-                        params["max_risk_fraction"], new_risk,
-                        evidence,
-                        "%s allocation review: fees took %.1f%% "
-                        "of the money its %d new settled picks "
-                        "used and they netted $%+.2f, so its "
-                        "per-trade bound moves %.1f%% -> %.1f%% "
-                        "of its own balance."
-                        % (self.platform.capitalize(), 100 * drag,
-                           stats["n"], stats["net"],
-                           100 * params["max_risk_fraction"],
-                           100 * new_risk), now))
-                    params = dict(params, max_risk_fraction=new_risk)
-            ret_g = stats["ret_on_cost"]
-            new_group = params["group_fraction"]
-            if ret_g < -0.05:
-                new_group = params["group_fraction"] * 0.95
-            elif ret_g > 0.05:
-                new_group = params["group_fraction"] * 1.05
-            new_group = round(_clamp(new_group, GROUP_MIN,
-                                     GROUP_MAX), 6)
-            if abs(new_group - params["group_fraction"]) >= 0.001:
+        # Per-trade and group bounds: replay the record against
+        # the platform's own worth trajectory (its start plus
+        # its settled results, in order) and set each bound to
+        # the share whose cap would have compounded fastest.
+        # Without a recorded platform start the worth path is
+        # unknown and the bounds stand.
+        starts = None
+        try:
+            from . import money
+            starts = money.platform_starts(farm.db)
+        except Exception:
+            starts = None
+        start = _num((starts or {}).get(self.platform))
+        if start is not None and rows:
+            worth = float(start)
+            trades = []
+            groups = {}
+            group_order = []
+            for r in rows:
+                cost = _pick_cost(r)
+                pnl = float(r.get("pnl") or 0)
+                if cost > 0:
+                    trades.append((pnl, cost, worth))
+                    key = r.get("group_key") or r.get("symbol") \
+                        or ""
+                    if key not in groups:
+                        groups[key] = [0.0, 0.0, worth]
+                        group_order.append(key)
+                    groups[key][0] += pnl
+                    groups[key][1] += cost
+                worth += pnl
+            new_risk = _best_bound(trades,
+                                   float(params["max_risk_fraction"]))
+            if new_risk is not None:
+                adjustments.append(self._adjust(
+                    "max_risk_fraction",
+                    params["max_risk_fraction"], new_risk,
+                    evidence,
+                    "%s allocation review: replaying its %d "
+                    "settled picks against its own balance, the "
+                    "per-trade bound that compounds fastest is "
+                    "%.1f%% of its balance, so the bound is set "
+                    "%.1f%% -> %.1f%%."
+                    % (self.platform.capitalize(), len(trades),
+                       100 * new_risk,
+                       100 * params["max_risk_fraction"],
+                       100 * new_risk), now))
+                params = dict(params, max_risk_fraction=new_risk)
+            group_trades = [(groups[k][0], groups[k][1],
+                             groups[k][2])
+                            for k in group_order
+                            if groups[k][1] > 0]
+            new_group = _best_bound(
+                group_trades, float(params["group_fraction"]))
+            if new_group is not None:
                 adjustments.append(self._adjust(
                     "group_fraction", params["group_fraction"],
                     new_group, evidence,
-                    "%s allocation review: its new settled picks "
-                    "returned %+.2f%% on their money, so the most "
-                    "one event group may hold moves %.1f%% -> "
-                    "%.1f%% of its own balance."
-                    % (self.platform.capitalize(), 100 * ret_g,
+                    "%s allocation review: replaying its %d "
+                    "settled event groups against its own "
+                    "balance, the group bound that compounds "
+                    "fastest is %.1f%% of its balance, so the "
+                    "bound is set %.1f%% -> %.1f%%."
+                    % (self.platform.capitalize(),
+                       len(group_trades), 100 * new_group,
                        100 * params["group_fraction"],
                        100 * new_group), now))
                 params = dict(params, group_fraction=new_group)
-        plain = ("%s allocation review: %d new settled picks "
+        plain = ("%s allocation review: %d settled picks "
                  "(net $%+.2f on $%.2f used, fees $%.2f); %s."
                  % (self.platform.capitalize(), stats["n"],
                     stats["net"], stats["cost"], stats["fees"],
@@ -429,9 +581,9 @@ class AllocationAnalyst:
                                              a["after"])
                         for a in adjustments))
                     if adjustments else
-                    "no parameter moved (needs %d new settled "
-                    "picks with a clear result; it has %d)"
-                    % (MIN_NEW_SETTLED, stats["n"])))
+                    "no parameter moved -- its record does not "
+                    "indicate a better value than the ones in "
+                    "force"))
         farm.ex("INSERT INTO allocation_reviews(ts, platform, "
                 "plain, evidence) VALUES(?,?,?,?)",
                 (now, self.platform, plain,
@@ -470,43 +622,58 @@ def review_all(farm, now=None):
         except Exception as e:
             out["platforms"][p] = {"error": "%s: %s"
                                    % (type(e).__name__, e)}
-    # Share weights across platforms, from the same windows the
-    # analysts just read (all settled since the epoch is too
-    # blunt; each analyst's window is since its last review --
-    # for the share judgment use the full settled record's
-    # return per dollar, which is the standing evidence).
-    full = {}
+    # Share weights across platforms: each platform's best
+    # average growth per trade -- the compounded growth of its
+    # own record at its own growth-optimal multiplier, divided
+    # by its trade count -- divided by the mean across
+    # platforms. A platform whose record compounds earns a
+    # larger share of new money; one whose best multiplier
+    # still loses ground earns none until its record improves.
+    growth = {}
+    counts = {}
     for p in PLATFORMS:
         rows = _settled_since(farm, p, 0.0)
-        full[p] = _outcome_stats(rows)
-    judged = [p for p in PLATFORMS
-              if full[p]["n"] >= MIN_SHARE_SETTLED
-              and full[p]["ret_on_cost"] is not None]
+        returns = _pick_returns(rows)
+        m = _growth_optimal_multiplier(returns)
+        if m is None or not returns:
+            continue
+        counts[p] = len(returns)
+        total = 0.0
+        ok = True
+        for r in returns:
+            term = 1.0 + m * r
+            if term <= 0:
+                ok = False
+                break
+            total += math.log(term)
+        if ok:
+            growth[p] = total / len(returns)
+    judged = [p for p in PLATFORMS if p in growth]
     if len(judged) >= 2:
-        mean_ret = sum(full[p]["ret_on_cost"] for p in judged) \
-            / len(judged)
-        for p in judged:
-            params = params_for(farm, p, now)
-            target = _clamp(1.0 + (full[p]["ret_on_cost"]
-                                   - mean_ret), SHARE_MIN, SHARE_MAX)
-            step = _clamp(target - params["share_weight"],
-                          -0.1, 0.1)
-            new = round(_clamp(params["share_weight"] + step,
-                               SHARE_MIN, SHARE_MAX), 6)
-            if abs(new - params["share_weight"]) >= 0.01:
-                AllocationAnalyst(farm, p)._adjust(
-                    "share_weight", params["share_weight"], new,
-                    {"platform": p, "ret_on_cost":
-                     full[p]["ret_on_cost"],
-                     "mean_ret_on_cost": round(mean_ret, 6),
-                     "settled": full[p]["n"]},
-                    "%s allocation review: its settled picks "
-                    "returned %+.2f%% per dollar against a "
-                    "cross-platform average of %+.2f%%, so its "
-                    "share of new money moves %.2f -> %.2f."
-                    % (p.capitalize(), 100 * full[p]["ret_on_cost"],
-                       100 * mean_ret, params["share_weight"], new),
-                    now)
+        mean_g = sum(growth[p] for p in judged) / len(judged)
+        if mean_g > 0:
+            for p in judged:
+                params = params_for(farm, p, now)
+                target = round(growth[p] / mean_g, 6) \
+                    if growth[p] > 0 else 0.0
+                if abs(target - params["share_weight"]) >= 1e-9:
+                    AllocationAnalyst(farm, p)._adjust(
+                        "share_weight", params["share_weight"],
+                        target,
+                        {"platform": p,
+                         "avg_log_growth_per_trade":
+                         round(growth[p], 6),
+                         "mean_avg_log_growth":
+                         round(mean_g, 6),
+                         "settled": counts[p]},
+                        "%s allocation review: its settled picks "
+                        "compound at %+.3f%% per trade at their "
+                        "best stake, against a cross-platform "
+                        "average of %+.3f%%, so its share of new "
+                        "money is set %.2f -> %.2f."
+                        % (p.capitalize(), 100 * growth[p],
+                           100 * mean_g, params["share_weight"],
+                           target), now)
     return out
 
 
@@ -519,7 +686,10 @@ def analyst_status(farm, now=None):
     for p in PLATFORMS:
         params = params_for(farm, p, now)
         adj = farm.one("SELECT * FROM allocation_adjustments "
-                       "WHERE platform=? ORDER BY ts DESC, id DESC "
+                       "WHERE platform=? AND param IN "
+                       "('kelly_fraction','max_risk_fraction',"
+                       "'group_fraction','share_weight') "
+                       "ORDER BY ts DESC, id DESC "
                        "LIMIT 1", (p,))
         line = ("%s allocation: Kelly %.3fx, per-trade bound "
                 "%.1f%% of its own balance, event-group bound "
