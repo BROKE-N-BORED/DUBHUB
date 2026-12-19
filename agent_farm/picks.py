@@ -555,7 +555,8 @@ def kelly_dollars(c, allowance, fraction=None):
                  "fraction": fraction, "shrink": round(shrink, 3)}
 
 
-def _allocate_proportional(cands, limits, room, groups, gov=None):
+def _allocate_proportional(cands, limits, room, groups, gov=None,
+                           alloc=None):
     """Binary picks: fractional Kelly on the conservative chance
     under the sizing governor (governor.py), capped by the
     governor's per-trade cap, real book depth and actual cash --
@@ -572,8 +573,22 @@ def _allocate_proportional(cands, limits, room, groups, gov=None):
     floored up; the venue minimum and at least a cent of expected
     value after exact fees are the only dollar tests.  Strongest
     expected return per dollar funds first, so a crowded batch
-    never scales everybody down to dust."""
+    never scales everybody down to dust.
+
+    v2.4.0 (Joshua's order): when ``alloc`` is given (the live
+    path), every pick is sized against ITS OWN PLATFORM's
+    account and learned allocation parameters (allocation.py):
+    the Kelly bankroll is the platform's own balance, the
+    fraction is the platform's learned Kelly fraction, and the
+    per-trade / event-group bounds are the platform's learned
+    bounds -- never below the trade's own minimum viable size,
+    so a small account sizes by its fee math, not by a fixed
+    percent of the whole pot. Without ``alloc`` (offline tests)
+    the starting priors stand in, applied to the one allowance
+    exactly as the old constants did."""
     from . import governor as _gov
+    from . import allocation as _alloc
+    from .money import platform_of_lane as _platform_of
     allowance = float(limits["allowance"])
     sized = []
     for c in cands:
@@ -590,11 +605,19 @@ def _allocate_proportional(cands, limits, room, groups, gov=None):
             timing = dynamic_timing(c)
             c = dict(c, dynamic_timing=timing)
         lane = c.get("lane") or "kalshi"
+        platform = _platform_of(lane) or lane
+        actx = (alloc or {}).get(platform)
         g = (gov or {}).get(lane)
-        fraction = g["fraction"] if g else _gov.FRACTION_FLOOR
-        # Every binary, proven or not: governor-fraction Kelly on
-        # THIS pick's calibrated chance after its exact fee.
-        raw, how = kelly_dollars(c, allowance, fraction=fraction)
+        if actx:
+            fraction = float(actx["params"]["kelly_fraction"])
+            base = float(actx["worth"])
+        else:
+            fraction = g["fraction"] if g else _gov.FRACTION_FLOOR
+            base = allowance
+        # Every binary, proven or not: fractional Kelly on THIS
+        # pick's calibrated chance after its exact fee, against
+        # its own platform's balance when accounts are live.
+        raw, how = kelly_dollars(c, base, fraction=fraction)
         learning = c.get("learning_factor", 1.0)
         how.update(p_used=p, learning_factor=learning,
                    evidence_class=c.get("evidence_class"),
@@ -622,11 +645,55 @@ def _allocate_proportional(cands, limits, room, groups, gov=None):
             else:
                 raw *= float(g["multiplier"])
         caps, dollars = [], raw
-        per_trade_cap = _gov.PER_TRADE_CAP * allowance
-        if dollars > per_trade_cap:
-            dollars = per_trade_cap
-            caps.append("per-trade cap (5% of the allowance, "
-                        "governor rule)")
+        min_viable = _alloc.minimum_viable_size(
+            lane, c.get("price"), c.get("min_order_size"))
+        how["minimum_viable"] = min_viable
+        how["bankroll"] = base
+        if actx:
+            bound, which = _alloc.bound_for(
+                actx["params"], actx["worth"], min_viable,
+                actx["cash"])
+            how["allocation"] = {
+                "platform": platform,
+                "kelly_fraction": float(
+                    actx["params"]["kelly_fraction"]),
+                "max_risk_fraction": float(
+                    actx["params"]["max_risk_fraction"]),
+                "group_fraction": float(
+                    actx["params"]["group_fraction"]),
+                "params_version": actx["params"].get("version"),
+                "platform_worth": round(float(actx["worth"]), 4),
+                "bound": bound, "bound_kind": which,
+                "minimum_viable": min_viable}
+            if dollars > bound:
+                dollars = bound
+                if which == "fee minimum":
+                    caps.append(
+                        "the smallest size whose fees stop "
+                        "dominating this trade ($%.2f) -- the "
+                        "learned bound is smaller, so the fee "
+                        "math sets the size" % min_viable)
+                elif which == "platform cash":
+                    caps.append("%s's own free cash ($%.2f)"
+                                % (platform.capitalize(), bound))
+                else:
+                    caps.append(
+                        "learned per-trade bound for %s (%.1f%% "
+                        "of its own $%.2f balance, set by its "
+                        "allocation record)"
+                        % (platform.capitalize(),
+                           100 * float(
+                               actx["params"]["max_risk_fraction"]),
+                           float(actx["worth"])))
+        else:
+            per_trade_cap = _alloc.PRIOR_MAX_RISK_FRACTION \
+                * allowance
+            if dollars > per_trade_cap:
+                dollars = per_trade_cap
+                caps.append("per-trade bound (the starting "
+                            "prior: 5% of the allowance, until "
+                            "the platform's allocation record "
+                            "sets its own)")
         if c.get("calibrated_prob") is not None and c.get("price"):
             # A binary can lose its WHOLE stake before any check
             # sees a stop, so Kelly sizes the stake itself and the
@@ -655,6 +722,10 @@ def _allocate_proportional(cands, limits, room, groups, gov=None):
 
     groups = dict(groups)
     left = max(0.0, float(room))
+    lefts = {}
+    if alloc:
+        for p, ctx in alloc.items():
+            lefts[p] = max(0.0, float(ctx.get("cash") or 0.0))
     for row in sorted(sized, key=lambda r: -strength(r)):
         c, dollars, caps, how = row
         if not dollars:
@@ -670,19 +741,45 @@ def _allocate_proportional(cands, limits, room, groups, gov=None):
             how["shared_bet_context"] = {"already_in": round(already,4),
                                           "factor": round(factor,4)}
             caps.append("money already on the same shared bet")
-        # Governor worst-case bound: one event group never holds
-        # more than the governor's share of the allowance, however
-        # strong the batch looks.  This is account protection on
-        # correlated outcomes, not a strategy setting.
-        from . import governor as _gov2
-        group_room = _gov2.EVENT_GROUP_CAP * allowance - already
-        if dollars > group_room:
-            dollars = max(0.0, group_room)
-            caps.append("event-group worst-case cap (10% of the "
-                        "allowance, governor rule)")
-        if dollars > left:
-            dollars = left
-            if "actual cash left" not in caps: caps.append("actual cash left")
+        # Worst-case bound for one event group: with per-platform
+        # accounts it is the platform's LEARNED group bound over
+        # its own balance (allocation.py; the old fixed 10% of
+        # the whole allowance survives only as the starting
+        # prior on the offline path). Account protection on
+        # correlated outcomes, learned per platform.
+        platform = _platform_of(c.get("lane") or "kalshi") \
+            or (c.get("lane") or "kalshi")
+        actx = (alloc or {}).get(platform)
+        if actx:
+            group_room = _alloc.group_bound_for(
+                actx["params"], actx["worth"], already)
+            if dollars > group_room:
+                dollars = max(0.0, group_room)
+                caps.append(
+                    "learned event-group bound for %s (%.1f%% of "
+                    "its own $%.2f balance, set by its allocation "
+                    "record)" % (platform.capitalize(),
+                                 100 * float(actx["params"]
+                                             ["group_fraction"]),
+                                 float(actx["worth"])))
+            plat_left = lefts.get(platform, 0.0)
+            if dollars > plat_left:
+                dollars = plat_left
+                caps.append("%s's own cash left"
+                            % platform.capitalize())
+        else:
+            group_room = _alloc.PRIOR_GROUP_FRACTION * allowance \
+                - already
+            if dollars > group_room:
+                dollars = max(0.0, group_room)
+                caps.append("event-group bound (the starting "
+                            "prior: 10% of the allowance, until "
+                            "the platform's allocation record "
+                            "sets its own)")
+            if dollars > left:
+                dollars = left
+                if "actual cash left" not in caps:
+                    caps.append("actual cash left")
         if dollars <= 0:
             how["refusal"] = ("$0: nothing fits %s. The cash stays "
                               "free." % (", ".join(caps) or "the caps"))
@@ -691,6 +788,8 @@ def _allocate_proportional(cands, limits, room, groups, gov=None):
         row[1] = dollars
         groups[group] = groups.get(group, 0.0) + dollars
         left -= dollars
+        if platform in lefts:
+            lefts[platform] = max(0.0, lefts[platform] - dollars)
     out = []
     for c, dollars, caps, how in sized:
         dollars = math.floor(max(0.0, dollars) * 100) / 100.0
@@ -714,6 +813,19 @@ def _allocate_proportional(cands, limits, room, groups, gov=None):
             how["refusal"] = ("$0: the whole claimed expected value "
                               "is under a cent after exact fees -- "
                               "activity, not a test.")
+        if dollars and how.get("minimum_viable") \
+                and dollars + (cost or 0.0) \
+                < how["minimum_viable"] - 0.005:
+            # No crumbs: what survived the bounds is under the
+            # smallest size this trade's own fee math can carry.
+            # Named plainly, with both numbers.
+            how["refusal"] = (
+                "$0: only $%.2f could be sized here, under the "
+                "$%.2f minimum this trade's own fees and contract "
+                "size require -- a smaller trade would be fees "
+                "and granularity, not the pick. It stays cash."
+                % (dollars, how["minimum_viable"]))
+            dollars, contracts = 0.0, 0.0
         if cost and contracts:
             how["ev"] = ev_mod.ev_range(
                 _p, c.get("calibrated_prob"), c["price"],
@@ -730,10 +842,12 @@ def _allocate_proportional(cands, limits, room, groups, gov=None):
             how["ev"]["size_reason"]["caps_hit"] = caps
             how["ev"]["evidence_class"] = c.get("evidence_class")
         how["why_plain"] = how.get("refusal") or (
-            "Allowance $%.0f. %s Limited by %s. Not bigger: %s. "
+            "%s $%.0f. %s Limited by %s. Not bigger: %s. "
             "Not smaller: it passed every gate after fees, so it "
             "gets real size, not a token lot."
-            % (allowance,
+            % ("Platform balance" if how.get("allocation")
+               else "Allowance",
+               how.get("bankroll", allowance),
                how.get("full_stake_loss_sizing") or "Risk-sized.",
                ", ".join(caps) if caps else "its own risk size",
                "full-stake loss, real depth, shared-bet money and actual cash"
@@ -843,7 +957,8 @@ def _coin_result(c, dollars, caps, how):
                 expected=0.0, caps=caps, sizing=how)
 
 
-def _allocate_coins(coins, limits, room, groups, gov=None):
+def _allocate_coins(coins, limits, room, groups, gov=None,
+                    alloc=None):
     """Fund whole campaigns, strongest first, or leave the cash.
 
     Every coin is one shared bet, so scaling a batch of nine down
@@ -858,7 +973,14 @@ def _allocate_coins(coins, limits, room, groups, gov=None):
     is shared in proportion to the headroom each coin earned.
     Nothing is thinned below what the engine can run, nothing is
     inflated to make a trade happen, and unspent room stays cash.
-    """
+
+    v2.4.0: with per-platform accounts (``alloc``), the room is
+    the COINS account's own cash, the account worth behind the
+    quality sizing is the coins account's own balance, and each
+    campaign is also bound by the coins platform's learned
+    per-trade bound (allocation.py)."""
+    from . import allocation as _alloc
+    actx = (alloc or {}).get("coins")
     rows = []
     g = (gov or {}).get("coins")
     for c in coins:
@@ -887,6 +1009,28 @@ def _allocate_coins(coins, limits, room, groups, gov=None):
         how["proof_size_factor"] = c.get("proof_size_factor", 1.0)
         how["evidence_class"] = c.get("evidence_class")
         desired, caps = raw, []
+        if actx:
+            bound, which = _alloc.campaign_bound_for(
+                actx["params"], actx["worth"],
+                float(c.get("viable_minimum") or 0.0), actx["cash"])
+            how["allocation"] = {
+                "platform": "coins",
+                "max_risk_fraction": float(
+                    actx["params"]["max_risk_fraction"]),
+                "group_fraction": float(
+                    actx["params"]["group_fraction"]),
+                "params_version": actx["params"].get("version"),
+                "platform_worth": round(float(actx["worth"]), 4),
+                "bound": bound, "bound_kind": which}
+            if desired > bound:
+                desired = bound
+                caps.append(
+                    "learned campaign bound for Coins (%.1f%% of "
+                    "its own $%.2f balance, set by its allocation "
+                    "record)"
+                    % (100 * float(actx["params"]
+                                   ["group_fraction"]),
+                       float(actx["worth"])))
         already = max(0.0, groups.get(c.get("group_key") or c.get("symbol"), 0.0))
         if already and desired:
             factor = desired / (desired + already)
@@ -983,6 +1127,7 @@ def allocate(cands, limits, open_exposure=0.0, group_exposure=None,
              and c.get("calibrated_prob") is None]
     others = [c for c in tagged if c not in coins]
     gov = None
+    alloc = None
     if farm is not None:
         from . import governor as _gov
         now = time.time() if now is None else now
@@ -992,15 +1137,45 @@ def allocate(cands, limits, open_exposure=0.0, group_exposure=None,
                 gov[lane] = _gov.evaluate(farm, lane, now)
             except Exception:
                 gov[lane] = None
+        # Per-platform accounts (v2.4.0): when the platform
+        # migration has run, sizing is judged per platform --
+        # its own balance, its own learned parameters. This
+        # path is strictly READ-ONLY (the batch it runs inside
+        # is one commit): the migration itself runs at chain
+        # start and at start_fake_money (money.py), and the
+        # allocation parameters are read without seeding.
+        try:
+            from . import money as _money
+            from . import allocation as _alloc_mod
+            pm = _money.platform_money(farm.db, now)
+            if pm and pm.get("migrated"):
+                alloc = {}
+                for p in _money.PLATFORMS:
+                    alloc[p] = {
+                        "worth": pm["platforms"][p]["worth"],
+                        "cash": pm["platforms"][p]["cash"],
+                        "params": _alloc_mod.params_for(
+                            farm, p, now, create=False)}
+        except Exception:
+            alloc = None
     out = _allocate_proportional(others, limits, room, groups,
-                                 gov=gov) if others else []
+                                 gov=gov, alloc=alloc) if others else []
     if coins:
-        spent = sum(r["dollars"] for r in out)
         for r in out:
             key = r.get("group_key") or r.get("symbol")
             groups[key] = groups.get(key, 0.0) + r["dollars"]
-        out += _allocate_coins(coins, limits, max(0.0, room - spent),
-                               groups, gov=gov)
+        if alloc:
+            coin_limits = dict(limits)
+            coin_limits["account_worth"] = alloc["coins"]["worth"]
+            out += _allocate_coins(
+                coins, coin_limits,
+                max(0.0, alloc["coins"]["cash"]), groups,
+                gov=gov, alloc=alloc)
+        else:
+            spent = sum(r["dollars"] for r in out)
+            out += _allocate_coins(coins, limits,
+                                   max(0.0, room - spent),
+                                   groups, gov=gov)
     out.sort(key=lambda r: r.pop("_alloc_index"))
     return out
 
@@ -1074,6 +1249,15 @@ class PickChain:
             # cash once, preserving every record (money.py). A
             # farm with no started test is untouched.
             migrate_unified_money(self.farm.db)
+            # Per-platform accounts (v2.4.0): split the allowance
+            # into per-platform starting balances by lifetime
+            # traded dollars, reconciled inside money.py; a
+            # failed reconciliation writes nothing.
+            try:
+                from .money import migrate_platform_money
+                migrate_platform_money(self.farm.db)
+            except Exception:
+                pass
 
     # -- typed numbers: nothing preselected in the shipped app -------
     def settings(self):
@@ -2415,22 +2599,37 @@ class PickChain:
         return sized
 
     # -- Kalshi lane ------------------------------------------------------
-    def _band_apply(self, model, calibrated, side, seconds_left, now):
+    def _band_apply(self, model, calibrated, side, seconds_left, now,
+                    price=None):
         """Band calibration from learning.py: the graded record in
         this chance's own probability band corrects the probability
         itself -- not only a bar or a size.  Small samples move it
-        a little and only downward; a real pattern moves it a lot."""
+        a little and only downward; a real pattern moves it a lot.
+        Steering (accuracy.band_verdict, inside the band dict):
+        where the model's calls in this band have run at/below
+        the price over a real graded record, the chance is pulled
+        all the way TO the price -- the gap is no edge -- never
+        merely blended toward it."""
         try:
             # The Kalshi ANALYZER team applies the history crew's
             # band correction; the picker never reads learning
             # directly (role separation, architecture.py).
             from .architecture import AnalyzerTeam
             band = AnalyzerTeam(self.farm, "kalshi", ensure=False).calibrate(
-                model, side=side, seconds_left=seconds_left, now=now)
+                model, price=price, side=side,
+                seconds_left=seconds_left, now=now)
         except Exception:
             return calibrated, None
         if not band or not band.get("n") or calibrated is None:
+            steering = (band or {}).get("steering") or {}
+            if steering.get("verdict") == "pulled" \
+                    and price is not None:
+                return round(max(0.01, min(0.99, float(price))),
+                             6), band
             return calibrated, band
+        steering = band.get("steering") or {}
+        if steering.get("verdict") == "pulled" and price is not None:
+            return round(max(0.01, min(0.99, float(price))), 6), band
         n = band["n"]
         markets = band.get("markets") or n
         if band["prob"] > calibrated and markets < 100:
@@ -2471,7 +2670,7 @@ class PickChain:
                 error = live.get("error") or 0.0
                 cal, band = self._band_apply(
                     model, live["calibrated_prob"], side,
-                    seconds_left, now)
+                    seconds_left, now, price=price)
                 live["calibrated_prob"] = cal
                 self._last_calibration = {
                     "past_similar_win_rate": None,
@@ -2522,7 +2721,8 @@ class PickChain:
         uncertainty = 0.08 if not n else min(0.15, math.sqrt(
             calibrated * (1 - calibrated) / (n + 25)) + abs(error) / 2)
         calibrated, band = self._band_apply(model, calibrated, side,
-                                            seconds_left, now)
+                                            seconds_left, now,
+                                            price=price)
         self._last_calibration["band_calibration"] = band
         return (calibrated, round(uncertainty, 4), n, round(error, 4),
                 source)
@@ -3469,7 +3669,13 @@ class PickChain:
         pnl = round(r["pnl"] or 0, 6)
         numbers = _numbers(r)
         if vault is None:
-            pct = chosen_vault_pct(self.farm)  # never old code default
+            # The sweep lands in THIS pick's platform's own
+            # set-aside (v2.4.0 per-platform accounts), at that
+            # platform's percent (its own if set, else the
+            # account-wide chosen percent).
+            from .money import platform_of_lane
+            pct = chosen_vault_pct(
+                self.farm, platform_of_lane(r.get("lane")))
             vault = round(pnl * (pct or 0) / 100.0, 6) if pnl > 0 else 0.0
         # A coin campaign already swept its own vault; the caller
         # passes that figure so it is never swept twice.

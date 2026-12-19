@@ -74,11 +74,17 @@ GUI use (paths default to this app, this python, the app data folder):
     install_watcher(app_dir, data_dir, python)
     set_watcher(True/False, app_dir, data_dir, python)
     uninstall_watcher(data_dir)
+
+On Windows the same switch talks to the Task Scheduler instead
+(schtasks): a per-user task that starts at login, restarts when it
+fails and ignores a second copy -- the systemd unit's behaviour in
+that system's own mechanism. The data folder there is
+%LOCALAPPDATA%\\agent-farm, with the same layout inside it.
 """
 import argparse
-import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -90,9 +96,18 @@ from pathlib import Path
 
 try:
     from .timeutil import format_time as _local_time
+    from .platform_layer import (IS_WINDOWS, default_data_dir,
+                                 lock_handle, process_exe_path,
+                                 spawn_detached, terminate_process,
+                                 unlock_handle)
 except ImportError:  # run as a plain script by the service
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from agent_farm.timeutil import format_time as _local_time
+    from agent_farm.platform_layer import (IS_WINDOWS, default_data_dir,
+                                           lock_handle, process_exe_path,
+                                           spawn_detached,
+                                           terminate_process,
+                                           unlock_handle)
 
 SERVICE = "agent-farm-watcher.service"
 AUTOSTART = "agent-farm-watcher.desktop"
@@ -164,8 +179,9 @@ def _data_dir(data_dir=None, home=None):
     env = os.environ.get("AGENT_FARM_DATA")
     if env and home is None:
         return _abs(env)
-    base = _abs(home) if home else Path.home()
-    return base / ".local" / "share" / "agent-farm"
+    if home is not None:
+        return _abs(home) / ".local" / "share" / "agent-farm"
+    return default_data_dir()
 
 
 def _config_home(home=None):
@@ -198,14 +214,14 @@ def _write(path, text, mode=0o644):
     """Whole file at once: a half-written service is never seen."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
     os.chmod(tmp, mode)
     os.replace(tmp, path)
 
 
 def _saved(data):
     try:
-        out = json.loads((data / "watcher-install.json").read_text())
+        out = json.loads((data / "watcher-install.json").read_text(encoding="utf-8"))
         return out if isinstance(out, dict) else {}
     except Exception:
         return {}
@@ -246,7 +262,26 @@ def desktop_quote(value):
 def _command(app, data, python):
     # The watcher file itself, not -m: no PYTHONPATH or working
     # folder to get wrong, and it finds its own app from its path.
+    if IS_WINDOWS:
+        return _win_command(app, data, python)
     return [str(python), "-u", str(app / "agent_farm" / "watcher.py"),
+            "--data-dir", str(data)]
+
+
+def _win_command(app, data, python):
+    """The Windows form of the watcher command. A windowless python
+    (pythonw.exe) is preferred when one sits beside the python the
+    install recorded, so no console ever flashes; the packaged
+    watcher program (DUBHUBWatcher.exe) takes the data folder as its
+    only argument, exactly the role watcher.py plays on Linux."""
+    exe = Path(python)
+    if exe.name.lower() == "python.exe":
+        windowless = exe.with_name("pythonw.exe")
+        if windowless.exists():
+            exe = windowless
+    if exe.name.lower().startswith("dubhubwatcher"):
+        return [str(exe), "--data-dir", str(data)]
+    return [str(exe), "-u", str(app / "agent_farm" / "watcher.py"),
             "--data-dir", str(data)]
 
 
@@ -294,7 +329,8 @@ def autostart_text(app, data, python, enabled=False):
 
 def _default_runner(cmd):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           errors="replace", timeout=20)
         return p.returncode, p.stdout or "", p.stderr or ""
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
@@ -331,7 +367,7 @@ def _systemd_state(home, runner):
 
 def _autostart_enabled(path):
     try:
-        lines = path.read_text().splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
         return False
     seen = {}
@@ -345,7 +381,7 @@ def _autostart_enabled(path):
 
 def _set_autostart_enabled(path, enabled):
     out, done = [], set()
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         key = line.partition("=")[0].strip()
         if key == "Hidden":
             line, _ = "Hidden=%s" % ("false" if enabled else "true"), done.add(key)
@@ -362,13 +398,176 @@ def _set_autostart_enabled(path, enabled):
     _write(path, "\n".join(out) + "\n", 0o755)
 
 
+# -- talking to the Windows Task Scheduler (the GUI's hands there) --------
+
+TASK_NAME = "DUBHUB Background Watcher"
+TASK_XML_NAME = "watcher-task.xml"
+_schtasks_cache = None
+
+
+def _schtasks(args, runner=None):
+    return (runner or _default_runner)(["schtasks"] + list(args))
+
+
+def schtasks_available(runner=None, which=None):
+    """schtasks ships with Windows, so presence is the whole check;
+    its answers are read per call, the way systemctl's are."""
+    global _schtasks_cache
+    if runner is None and which is None and _schtasks_cache is not None:
+        return _schtasks_cache
+    ok = bool((which or shutil.which)("schtasks"))
+    if runner is None and which is None:
+        _schtasks_cache = ok
+    return ok
+
+
+def _cmdline_quote(value):
+    """One Windows command-line argument (CommandLineToArgvW rules):
+    quoted when it holds a space or quote, backslashes doubled only
+    where they would escape a quote or the closing quote."""
+    s = _check_path(value)
+    if s and not any(c in s for c in ' \t"'):
+        return s
+    out, backslashes = ['"'], 0
+    for ch in s:
+        if ch == "\\":
+            backslashes += 1
+        elif ch == '"':
+            out.append("\\" * (2 * backslashes + 1) + '"')
+            backslashes = 0
+        else:
+            out.append("\\" * backslashes + ch)
+            backslashes = 0
+    out.append("\\" * (2 * backslashes))
+    out.append('"')
+    return "".join(out)
+
+
+def _xml_text(value):
+    from xml.sax.saxutils import escape
+    return escape(str(value), {'"': "&quot;"})
+
+
+def task_xml(app, data, python, enabled=False):
+    """The Task Scheduler definition of the watcher: starts at
+    login after a short delay, restarts when it fails, ignores a
+    second copy, starts when available after sleep -- the systemd
+    unit's behaviour in the other system's own words. ``enabled``
+    carries the person's saved choice; a fresh install writes the
+    task disabled, because installing is not turning on."""
+    app, data = Path(app), Path(data)
+    cmd = _win_command(app, data, python)
+    args = " ".join(_cmdline_quote(a) for a in cmd[1:])
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" '
+        'xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <RegistrationInfo>\n"
+        "    <Description>DUBHUB background watcher "
+        "(fake-money recording, one check a minute)</Description>\n"
+        "  </RegistrationInfo>\n"
+        "  <Triggers>\n"
+        "    <LogonTrigger>\n"
+        "      <Enabled>true</Enabled>\n"
+        "      <Delay>PT15S</Delay>\n"
+        "    </LogonTrigger>\n"
+        "  </Triggers>\n"
+        "  <Principals>\n"
+        '    <Principal id="Author">\n'
+        "      <LogonType>InteractiveToken</LogonType>\n"
+        "      <RunLevel>LeastPrivilege</RunLevel>\n"
+        "    </Principal>\n"
+        "  </Principals>\n"
+        "  <Settings>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew"
+        "</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>false"
+        "</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        "    <AllowHardTerminate>true</AllowHardTerminate>\n"
+        "    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        "    <AllowStartOnDemand>true</AllowStartOnDemand>\n"
+        "    <Enabled>%s</Enabled>\n"
+        "    <Hidden>true</Hidden>\n"
+        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        "    <Priority>7</Priority>\n"
+        "    <RestartOnFailure>\n"
+        "      <Interval>PT1M</Interval>\n"
+        "      <Count>3</Count>\n"
+        "    </RestartOnFailure>\n"
+        "  </Settings>\n"
+        '  <Actions Context="Author">\n'
+        "    <Exec>\n"
+        "      <Command>%s</Command>\n"
+        "      <Arguments>%s</Arguments>\n"
+        "      <WorkingDirectory>%s</WorkingDirectory>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n"
+        % ("true" if enabled else "false",
+           _xml_text(cmd[0]), _xml_text(args), _xml_text(str(app))))
+
+
+def _schtasks_state(runner=None):
+    """{enabled, running, state} from the scheduler's own answer, or
+    None when the task is not there.
+
+    Enabled comes from the task XML (<Settings><Enabled>), which
+    is the same in every Windows language; the verbose list's
+    labels are translated, and reading only those meant a
+    non-English Windows reported the watcher off and an upgrade
+    rewrote the task disabled.  The list is still read for
+    "running" where its English labels exist, and the pid file's
+    own evidence covers running everywhere else.
+    """
+    rc, out, _ = _schtasks(
+        ["/Query", "/TN", TASK_NAME, "/XML"], runner)
+    enabled = None
+    if rc == 0 and out:
+        m = re.search(r"<Settings>.*?<Enabled>(true|false)</Enabled>",
+                      out, re.S)
+        if m:
+            enabled = m.group(1) == "true"
+    rc, out, _ = _schtasks(
+        ["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"], runner)
+    if rc != 0:
+        if enabled is None:
+            return None
+        return {"enabled": enabled, "running": False,
+                "state": "unknown"}
+    fields = {}
+    for line in (out or "").splitlines():
+        if ":" in line:
+            key, _, value = line.partition(":")
+            fields[key.strip().lower()] = value.strip()
+    state = fields.get("scheduled task state", "")
+    status = fields.get("status", "")
+    if enabled is None:
+        enabled = state.lower() == "enabled"
+    return {"enabled": enabled,
+            "running": status.lower() == "running",
+            "state": status or state or "unknown"}
+
+
 # -- the watcher process itself, for the autostart fallback ---------------
 
 def _watcher_pid(data):
     """The saved pid only if that process really is this watcher:
     pid numbers get reused, and nothing else is ever signalled."""
+    if IS_WINDOWS:
+        # The pid file records the program the watcher started as;
+        # the live process must be running that same program.
+        try:
+            saved = json.loads((data / "watcher.pid").read_text(encoding="utf-8"))
+            pid, exe = int(saved["pid"]), str(saved["exe"])
+        except Exception:
+            return None
+        running = process_exe_path(pid)
+        if running and os.path.normcase(running) == os.path.normcase(exe):
+            return pid
+        return None
     try:
-        pid = int((data / "watcher.pid").read_text().strip())
+        pid = int((data / "watcher.pid").read_text(encoding="utf-8").strip())
         cmd = (PROC_ROOT / str(pid) / "cmdline").read_bytes()
     except Exception:
         return None
@@ -379,16 +578,43 @@ def _watcher_pid(data):
     return None
 
 
+def _write_pid_file(data):
+    if IS_WINDOWS:
+        (data / "watcher.pid").write_text(json.dumps(
+            {"pid": os.getpid(),
+             "exe": str(Path(sys.executable).absolute())}) + "\n", encoding="utf-8")
+    else:
+        (data / "watcher.pid").write_text(
+            str(os.getpid()) + "\n", encoding="utf-8")
+
+
+def _pid_file_is_mine(data):
+    try:
+        raw = (data / "watcher.pid").read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    if IS_WINDOWS:
+        try:
+            return int(json.loads(raw)["pid"]) == os.getpid()
+        except Exception:
+            return False
+    return raw == str(os.getpid())
+
+
 def _launch(data, popen=None):
     saved = _saved(data)
     app = _app_dir(saved.get("app_dir"))
     python = saved.get("python") or sys.executable
     data.mkdir(parents=True, exist_ok=True)
-    log = open(data / "watcher.log", "a")
+    log = open(data / "watcher.log", "a", encoding="utf-8")
     try:
-        (popen or subprocess.Popen)(
-            _command(app, data, python), stdin=subprocess.DEVNULL,
-            stdout=log, stderr=log, start_new_session=True, close_fds=True)
+        if popen is None and IS_WINDOWS:
+            spawn_detached(_command(app, data, python), log)
+        else:
+            (popen or subprocess.Popen)(
+                _command(app, data, python), stdin=subprocess.DEVNULL,
+                stdout=log, stderr=log, start_new_session=True,
+                close_fds=True)
     finally:
         log.close()
 
@@ -397,7 +623,10 @@ def _stop_process(data, kill=None):
     pid = _watcher_pid(data)
     if pid and pid != os.getpid():
         try:
-            (kill or os.kill)(pid, signal.SIGTERM)
+            if kill is not None:
+                kill(pid, signal.SIGTERM)
+            else:
+                terminate_process(pid)
         except OSError:
             pass
     return pid
@@ -489,10 +718,32 @@ def _db_facts(data):
     return facts
 
 
-def watcher_status(data_dir=None, *, home=None, runner=None, which=None,
-                   now=None):
-    now = time.time() if now is None else now
-    data = _data_dir(data_dir, home)
+def _status_head(data, home, runner, which):
+    """The installed / enabled / running head of the status: the
+    same three questions on every system, answered by systemd or
+    the autostart folder on Linux and by the Task Scheduler on
+    Windows."""
+    if IS_WINDOWS:
+        out = {"ok": True, "installed": False, "enabled": False,
+               "on": False, "running": False, "method": None,
+               "systemd_available": False,
+               "service_path": TASK_NAME, "autostart_path": "",
+               "data_dir": str(data), "state": "not installed"}
+        state = (_schtasks_state(runner)
+                 if schtasks_available(runner, which) else None)
+        if state is not None:
+            pid = _watcher_pid(data)
+            out.update(installed=True, method="schtasks",
+                       enabled=state["enabled"],
+                       running=state["running"] or bool(pid),
+                       pid=pid, state=state["state"])
+        elif _saved(data).get("method") == "schtasks":
+            # Installed, but the scheduler is not answering right
+            # now. Say so; do not claim it is running.
+            out.update(installed=True, method="schtasks",
+                       state="task scheduler not answering")
+        out["on"] = out["enabled"]
+        return out
     service, auto = _service_path(home), _autostart_path(home)
     have_systemd = systemd_available(runner, which)
     out = {"ok": True, "installed": False, "enabled": False, "on": False,
@@ -515,6 +766,14 @@ def watcher_status(data_dir=None, *, home=None, runner=None, which=None,
                    enabled=_wants_link(home).exists(),
                    state="service manager not answering")
     out["on"] = out["enabled"]
+    return out
+
+
+def watcher_status(data_dir=None, *, home=None, runner=None, which=None,
+                   now=None):
+    now = time.time() if now is None else now
+    data = _data_dir(data_dir, home)
+    out = _status_head(data, home, runner, which)
     out.update(_db_facts(data))
     beat = out["heartbeat"] or {}
     out["last_check"] = beat.get("last_check")
@@ -606,7 +865,23 @@ def install_watcher(app_dir=None, data_dir=None, python=None, *, home=None,
         was_on = (auto.exists() and _autostart_enabled(auto)) or \
             _wants_link(home).exists()
         method = None
-        if systemd_available(runner, which):
+        if IS_WINDOWS:
+            prior = _schtasks_state(runner)
+            xml_path = data / TASK_XML_NAME
+            xml_path.write_bytes(task_xml(
+                app, data, python,
+                enabled=bool(prior and prior["enabled"])
+            ).encode("utf-16"))
+            rc, _, err = _schtasks(
+                ["/Create", "/TN", TASK_NAME, "/XML", str(xml_path),
+                 "/F"], runner)
+            if rc == 0:
+                method = "schtasks"
+            else:
+                raise ValueError(
+                    "the task scheduler refused the watcher task: %s"
+                    % (err or "no reason given").strip()[-400:])
+        if method is None and systemd_available(runner, which):
             _write(service, service_text(app, data, python))
             rc, _, err = _systemctl(["daemon-reload"], runner)
             if rc == 0:
@@ -658,7 +933,31 @@ def set_watcher(on, app_dir=None, data_dir=None, python=None, *, home=None,
         return status
     error = ""
     try:
-        if status["method"] == "systemd" and status["systemd_available"]:
+        if status["method"] == "schtasks":
+            if on:
+                rc, _, err = _schtasks(
+                    ["/Change", "/TN", TASK_NAME, "/ENABLE"], runner)
+                if rc != 0:
+                    error = (err or "the task scheduler refused"
+                             ).strip()[-400:]
+                else:
+                    rc, _, err = _schtasks(["/Run", "/TN", TASK_NAME],
+                                           runner)
+                    if rc != 0 and not _watcher_pid(data):
+                        _launch(data, popen)  # now, not only at login
+                        for _ in range(40):
+                            if _watcher_pid(data):
+                                break
+                            time.sleep(0.05)
+            else:
+                _schtasks(["/End", "/TN", TASK_NAME], runner)
+                rc, _, err = _schtasks(
+                    ["/Change", "/TN", TASK_NAME, "/DISABLE"], runner)
+                _stop_process(data, _kill)
+                if rc != 0:
+                    error = (err or "the task scheduler refused"
+                             ).strip()[-400:]
+        elif status["method"] == "systemd" and status["systemd_available"]:
             args = (["enable", "--now", SERVICE] if on
                     else ["disable", "--now", SERVICE])
             rc, _, err = _systemctl(args, runner)
@@ -693,6 +992,22 @@ def uninstall_watcher(data_dir=None, *, home=None, runner=None, which=None,
                       _kill=None):
     """Stop it, remove its files, keep every recorded row."""
     data = _data_dir(data_dir, home)
+    if IS_WINDOWS:
+        if schtasks_available(runner, which):
+            _schtasks(["/End", "/TN", TASK_NAME], runner)
+            _schtasks(["/Delete", "/TN", TASK_NAME, "/F"], runner)
+        _stop_process(data, _kill)
+        for path in (data / "watcher-install.json", data / "watcher.pid",
+                     data / TASK_XML_NAME):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        out = watcher_status(data, home=home, runner=runner, which=which)
+        out["text"] = ("Background watcher removed. Every recorded row "
+                       "is kept; recording now runs only while the app "
+                       "is open.")
+        return out
     if systemd_available(runner, which) and _service_path(home).exists():
         _systemctl(["disable", "--now", SERVICE], runner)
     _stop_process(data, _kill)
@@ -745,6 +1060,17 @@ def _sync_alerts(farm, now, notifier=None):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         from agent_farm.alerts import sync_exit_alerts
     return sync_exit_alerts(farm, now=now, notifier=notifier)
+
+
+def _real_cycle(farm):
+    """realexec.real_cycle, found the same way. It no-ops instantly
+    off Windows / in paper mode; the import is the only cost here."""
+    if __package__:
+        from .realexec import real_cycle
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from agent_farm.realexec import real_cycle
+    return real_cycle(getattr(farm, "data_dir"))
 
 
 def watcher_cycle(farm, now=None, notifier=None):
@@ -870,6 +1196,17 @@ def watcher_cycle(farm, now=None, notifier=None):
     counts["exit_alerts_new"] = len(alerts.get("new") or [])
     if alerts.get("urgent"):
         detail = alerts["banner"] + " " + detail
+    # Real-money pass (Windows build only): refresh open real
+    # orders and run planned exits. realexec refuses instantly
+    # anywhere but Windows with a real lane on, so on Linux and in
+    # paper mode this costs one import check and does nothing.
+    try:
+        real_summary = _real_cycle(farm)
+        if real_summary:
+            counts["real_refreshed"] = real_summary.get("refreshed", 0)
+            counts["real_exits"] = real_summary.get("exits_sent", 0)
+    except Exception:
+        pass
     farm.trading.heartbeat("watcher", status, detail, counts,
                            now=now, ok=ok)
     return {"ts": now, "status": status, "ok": ok, "polled": polled,
@@ -1133,6 +1470,30 @@ def _records_loop(data, stop, interval=RECORDS_SECONDS,
                 pass
 
 
+def _sink_none_streams(data):
+    """Point missing console streams at watcher.log.
+
+    The Windows task runs pythonw.exe, which provides no console:
+    sys.stdout/sys.stderr are None and the first print() in the
+    loop raises, killing the watcher after one cycle (the GUI
+    launcher already sinks its streams; the watcher never got the
+    same treatment).  A real console is left exactly as it is.
+    """
+    if sys.stdout is not None and sys.stderr is not None:
+        return None
+    try:
+        data.mkdir(parents=True, exist_ok=True)
+        sink = open(data / "watcher.log", "a", buffering=1,
+                    encoding="utf-8", errors="replace")
+    except Exception:
+        return None
+    if sys.stdout is None:
+        sys.stdout = sink
+    if sys.stderr is None:
+        sys.stderr = sink
+    return sink
+
+
 def run_watcher(data_dir=None, once=False, *, interval=POLL_SECONDS, farm=None,
                 clock=time.time, sleeper=None, stop_event=None,
                 max_cycles=None, records=True, history=True,
@@ -1142,9 +1503,10 @@ def run_watcher(data_dir=None, once=False, *, interval=POLL_SECONDS, farm=None,
     causes a burst: the next check is simply the next one."""
     data = _abs(farm.data_dir) if farm is not None else _data_dir(data_dir)
     data.mkdir(parents=True, exist_ok=True)
-    handle = open(data / "watcher.lock", "a+")
+    _sink_none_streams(data)
+    handle = open(data / "watcher.lock", "a+", encoding="utf-8")
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_handle(handle, nonblocking=True)
     except BlockingIOError:
         handle.close()
         return {"ran": False, "cycles": 0,
@@ -1156,7 +1518,7 @@ def run_watcher(data_dir=None, once=False, *, interval=POLL_SECONDS, farm=None,
     own_farm, old_handlers = farm is None, {}
     last, cycles, said = None, 0, None
     try:
-        (data / "watcher.pid").write_text(str(os.getpid()) + "\n")
+        _write_pid_file(data)
         if farm is None:
             farm = _make_farm(data)
         if records and not once:
@@ -1207,7 +1569,7 @@ def run_watcher(data_dir=None, once=False, *, interval=POLL_SECONDS, farm=None,
             except (ValueError, OSError):
                 pass
         try:
-            if (data / "watcher.pid").read_text().strip() == str(os.getpid()):
+            if _pid_file_is_mine(data):
                 (data / "watcher.pid").unlink()
         except OSError:
             pass
@@ -1216,7 +1578,7 @@ def run_watcher(data_dir=None, once=False, *, interval=POLL_SECONDS, farm=None,
                 farm.db.close()
             except Exception:
                 pass
-        fcntl.flock(handle, fcntl.LOCK_UN)
+        unlock_handle(handle)
         handle.close()
 
 

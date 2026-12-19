@@ -63,7 +63,7 @@ behind it sit in the same dict for Show details. No network, no
 model, no trade is ever changed here.
 """
 from .timeutil import local_date, local_datetime, parse_saved_time
-import fcntl
+from .platform_layer import lock_handle, unlock_handle
 import hashlib
 import json
 import re
@@ -1945,9 +1945,9 @@ class RecordsKeeper:
         now = time.time() if now is None else now
         started = time.monotonic()
         deadline = started + max(0.0, float(seconds))
-        handle = open(self.data_dir / "records-keeper.lock", "a+")
+        handle = open(self.data_dir / "records-keeper.lock", "a+", encoding="utf-8")
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_handle(handle, nonblocking=True)
         except BlockingIOError:
             handle.close()
             return {"ran": False, "skipped": True, "ts": now,
@@ -2019,7 +2019,7 @@ class RecordsKeeper:
                         " The daily pass waits for the next quiet "
                         "pass; it is still due.")}
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            unlock_handle(handle)
             handle.close()
 
     # -- data health, search, retention ----------------------------------

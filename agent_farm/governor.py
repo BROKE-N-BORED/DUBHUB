@@ -36,15 +36,17 @@ evaluation; the truth is always recomputed from the finished
 picks and the graded chances, so a protection lifts the moment
 the record says it should, with nothing to clear by hand.
 
-Sizing rules this module carries (the approved research sizing
-rules): fractional Kelly between 0.10x and 0.25x, a 5 percent
-per-trade cap, and a 10 percent event-group worst-case cap, the
-caps as fractions of the allowance.  The Kelly fraction from
-here is the ONLY Kelly fraction source once the pick chain is
-wired to it, and fractions feed calibrated chances only -- the
-caller must pass the calibrated chance, never the raw model
-chance; this module cannot see the pick, so it documents the
-rule instead of enforcing it.
+Sizing rules this module carries: fractional Kelly between
+0.10x and 0.25x by graded skill -- the PRIOR the learned
+allocation (allocation.py) seeds each platform's effective
+Kelly fraction from. The per-trade and event-group bounds are
+NOT here anymore: they are learned per platform in
+allocation.py (v2.4.0), starting from the old 5% / 10% values
+as priors and adjusted by an allocation analyst from each
+platform's own record. The Kelly fraction from here feeds
+calibrated chances only -- the caller must pass the calibrated
+chance, never the raw model chance; this module cannot see the
+pick, so it documents the rule instead of enforcing it.
 
 Paper only, like the rest of the farm.  No network, no orders:
 this module reads the farm's own tables and writes its cache.
@@ -55,12 +57,16 @@ import time
 # The lanes the governor judges, each on its own record only.
 LANES = ("kalshi", "polymarket", "coins")
 
-# Approved research sizing rules, as fractions of the allowance:
-# fractional Kelly 0.10-0.25x (see kelly_fraction), a 5% per-trade
-# cap, and a 10% event-group worst-case cap (all the picks that
-# share one event together may not put more than this at risk).
-PER_TRADE_CAP = 0.05
-EVENT_GROUP_CAP = 0.10
+# NOTE (v2.4.0): the fixed 5% per-trade cap and 10% event-group
+# cap that used to live here as PER_TRADE_CAP / EVENT_GROUP_CAP
+# are GONE as governing constants -- Joshua rejected fixed caps
+# set by the assistant. Those values survive only as the
+# starting priors of the learned allocation parameters in
+# allocation.py, which an allocation analyst adjusts per
+# platform from that platform's own allocation record. The
+# fractional Kelly band below (0.10x-0.25x) remains: it is the
+# prior the learned Kelly fraction is seeded from and pulled
+# toward, not a cap on any trade.
 
 FRACTION_FLOOR = 0.10     # fractional Kelly floor, x
 FRACTION_MAX = 0.25       # fractional Kelly ceiling, x

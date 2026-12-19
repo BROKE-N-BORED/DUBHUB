@@ -31,7 +31,8 @@ from PySide6.QtCore import Qt, QSettings, QThread, QTimer, Signal
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
+    QMessageBox,
     QCheckBox, QPlainTextEdit, QPushButton, QScrollArea,
     QSizePolicy, QSlider, QStackedWidget,
     QVBoxLayout, QWidget)
@@ -39,7 +40,7 @@ from PySide6.QtWidgets import (
 from .core import (VERSION, Coordinator, Farm, OllamaClient, OllamaError,
                    approval_confirmation, approve, classify_request,
                    ram_status, reject_approval)
-from .theme import STYLE, GlassPanel, HiveView, backdrop
+from .theme import STYLE, GlassPanel, HiveView, backdrop, stylesheet
 from .timeutil import parse_saved_time, timezone_name
 from .plain import (age_text, existing_trades, format_time, plain_error,
                     plain_reason, plain_symbol, plural)
@@ -59,6 +60,7 @@ from .visual import (BaseDetail, DetailPanel, EquityChart, GapGauge,
 from .visual import ago as visual_ago
 from .coordinator import coordinator as hive_coordinator
 from .phone_deck import DeckError, PhoneDeck
+from .platform_layer import IS_WINDOWS, default_data_dir, open_path
 from .qr import qr_pixmap
 
 __all__ = ["Window", "main", "STYLE", "load_state", "data_dir"]
@@ -160,7 +162,7 @@ def _open_path(value):
     path = Path(str(value or "")).expanduser()
     if not path.exists():
         return False
-    subprocess.Popen(["xdg-open", str(path if path.is_dir() else path.parent)])
+    open_path(path if path.is_dir() else path.parent)
     return True
 
 
@@ -477,6 +479,15 @@ def _chance_fields(row):
         plain_nums = nums.get("pick_numbers_plain")
         if plain_nums:
             lines.append(str(plain_nums))
+    # Steering, when the graded record judged this pick's band:
+    # the pulled-to-price (or gap-kept) sentence is part of why
+    # this pick was or was not trusted, so it always fits inside
+    # the why lines' cap.
+    steering = (nums.get("band_calibration") or {}).get(
+        "steering") or {}
+    if steering.get("verdict") in ("pulled", "trusted") \
+            and steering.get("plain"):
+        lines = lines[:3] + [str(steering["plain"])]
     out["why_lines"] = lines[:4]
     # Plain contract math: contracts, cents each, dollars in/out.
     filled = _num(row.get("filled"), row.get("contracts"))
@@ -1177,15 +1188,17 @@ def load_state(farm, now=None):
 
 
 def data_dir():
-    return Path(os.environ.get(
-        "AGENT_FARM_DATA",
-        Path.home() / ".local" / "share" / "agent-farm"))
+    return default_data_dir()
 
 
 def setup_log(folder):
     folder.mkdir(parents=True, exist_ok=True)
+    # encoding spelled out: the Windows default (cp1252) cannot
+    # write every character a market name or traceback can carry,
+    # and a log line that fails to write is a lost error.
     handler = RotatingFileHandler(folder / "agent-farm.log",
-                                  maxBytes=500000, backupCount=3)
+                                  maxBytes=500000, backupCount=3,
+                                  encoding="utf-8", errors="replace")
     handler.setFormatter(logging.Formatter(
         "%(asctime)s %(levelname)s %(message)s"))
     log = logging.getLogger("agent_farm")
@@ -1235,6 +1248,7 @@ class Window(QMainWindow):
         self.data = Path(getattr(self.farm, "data_dir", data_dir()))
         self.log = setup_log(self.data)
         self.state = {}
+        self._real_theme = False
         self.screen_name = "Home"
         self.lane_filter = "all"
         self.refresh_timings = {}
@@ -1275,6 +1289,12 @@ class Window(QMainWindow):
         column.setContentsMargins(16, 10, 16, 12)
         column.setSpacing(9)
         column.addLayout(self._top_bar())
+        self.real_banner = None
+        if IS_WINDOWS:
+            self.real_banner = QLabel("")
+            self.real_banner.setObjectName("realBanner")
+            self.real_banner.setVisible(False)
+            column.addWidget(self.real_banner)
         self.stack = QStackedWidget()
         self.stack.setMinimumSize(0, 0)
         self.pages = {"Home": self._home_page(),
@@ -1314,6 +1334,8 @@ class Window(QMainWindow):
         self.phone_timer.start(2000)
 
         self.refresh_all()
+        if IS_WINDOWS:
+            self._sync_real_mode_ui()
         self._sync_recording()
         if self.trade_timer.isActive() \
                 and self.farm.get_setting("trading_recording") == "1":
@@ -1321,7 +1343,9 @@ class Window(QMainWindow):
 
     def paintEvent(self, _event):
         painter = QPainter(self)
-        painter.drawPixmap(0, 0, backdrop(self.width(), self.height()))
+        painter.drawPixmap(0, 0, backdrop(
+            self.width(), self.height(),
+            real=getattr(self, "_real_theme", False)))
         painter.end()
 
     # -- chrome: name, four screens, one stop button ---------------------
@@ -1335,6 +1359,25 @@ class Window(QMainWindow):
         self.top_note = QLabel("fake money only")
         self.top_note.setObjectName("hint")
         row.addWidget(self.top_note)
+        self.mode_switch = None
+        if IS_WINDOWS:
+            # THE real-money control: one switch at the top of the
+            # app. Paper is the normal theme; Real shifts the whole
+            # app's color and turns real orders on. One click each
+            # way -- the same kind of control the paper lanes use.
+            mode_label = QLabel("Money:")
+            mode_label.setObjectName("hint")
+            row.addWidget(mode_label)
+            self.mode_switch = QPushButton("PAPER")
+            self.mode_switch.setObjectName("modeSwitch")
+            self.mode_switch.setCheckable(True)
+            self.mode_switch.setToolTip(
+                "Paper money or real money, for the whole app. "
+                "Flip to REAL MONEY and the whole app changes "
+                "color; real orders can then be placed. Flip back "
+                "and everything is paper again.")
+            self.mode_switch.toggled.connect(self._on_mode_switch)
+            row.addWidget(self.mode_switch)
         row.addStretch(1)
         self.nav_buttons = {}
         for name in SCREENS:
@@ -2303,13 +2346,15 @@ class Window(QMainWindow):
                       "reset for its own price and time. Accuracy "
                       "is per platform, never blended.", "guide")
         top.addWidget(guide, 1)
-        self.learn_map_btn = QPushButton("See the learning map")
+        self.learn_map_btn = QPushButton("See the numbers")
         self.learn_map_btn.setFixedSize(190, 40)
         self.learn_map_btn.clicked.connect(self._toggle_learn_map)
         top.addWidget(self.learn_map_btn)
         lay.addLayout(top)
-        # The map: same record, drawn.  It never replaces the
-        # numbers -- the cards stay one tap away.
+        # The map IS the Learning screen (Joshua's spec): the
+        # per-platform graph of sources, analysts, corrections
+        # and the picks they touched.  The numbered cards stay
+        # one tap away behind the button, never the default.
         self.learn_map_box = QWidget()
         map_lay = QVBoxLayout(self.learn_map_box)
         map_lay.setContentsMargins(0, 0, 0, 0); map_lay.setSpacing(6)
@@ -2321,9 +2366,9 @@ class Window(QMainWindow):
             "changed, and which picks it touched.", "plainText")
         self.learn_map_detail.setFixedHeight(86)
         map_lay.addWidget(self.learn_map_detail)
-        self.learn_map_box.hide()
         lay.addWidget(self.learn_map_box, 1)
         self.learn_cards_box = QWidget()
+        self.learn_cards_box.hide()
         lay.addWidget(self.learn_cards_box, 1)
         cards_lay = QVBoxLayout(self.learn_cards_box)
         cards_lay.setContentsMargins(0, 0, 0, 0)
@@ -2371,22 +2416,39 @@ class Window(QMainWindow):
                            "What finished trades did")):
             cards[key], self._learn_bodies[key] = \
                 self._learn_card(name)
+        # Own-past tracking: is each platform predicting better
+        # than its own previous trades?  One card a platform,
+        # never blended; the market price is only the honesty
+        # check underneath (Joshua, 2026-12-18).
+        for key, name in (("track_kalshi",
+                           "7 · Beating its own past — Kalshi"),
+                          ("track_polymarket",
+                           "Beating its own past — Polymarket"),
+                          ("track_coins",
+                           "Beating its own past — Coins")):
+            cards[key], self._learn_bodies[key] = \
+                self._learn_card(name)
         row = QHBoxLayout(); row.setSpacing(7)
         row.addWidget(cards["reviewed"], 10)
         row.addWidget(cards["found"], 12)
         row.addWidget(cards["changed"], 10)
-        lay.addLayout(row, 16)
+        lay.addLayout(row, 14)
         row = QHBoxLayout(); row.setSpacing(7)
         row.addWidget(cards["picks"], 12)
         row.addWidget(cards["results"], 9)
         row.addWidget(cards["trade"], 12)
-        lay.addLayout(row, 21)
+        lay.addLayout(row, 19)
         row = QHBoxLayout(); row.setSpacing(7)
         row.addWidget(cards["acc_kalshi"], 12)
         row.addWidget(cards["acc_polymarket"], 11)
         row.addWidget(cards["acc_coins"], 10)
         row.addWidget(cards["acc_errors"], 10)
-        lay.addLayout(row, 19)
+        lay.addLayout(row, 16)
+        row = QHBoxLayout(); row.setSpacing(7)
+        row.addWidget(cards["track_kalshi"], 12)
+        row.addWidget(cards["track_polymarket"], 11)
+        row.addWidget(cards["track_coins"], 10)
+        lay.addLayout(row, 13)
         self._learning_signature = None
         return page
 
@@ -2395,10 +2457,11 @@ class Window(QMainWindow):
         self.learn_map_box.setVisible(show_map)
         self.learn_cards_box.setVisible(not show_map)
         self.learn_map_btn.setText(
-            "Back to the numbers" if show_map else "See the learning map")
+            "See the numbers" if show_map else "Back to the map")
         if show_map:
             d = self.state.get("learning_view") or {}
-            self.learn_map.set_data(d.get("map") or {})
+            self.learn_map.set_data(
+                d.get("map_graph") or d.get("map") or {})
             lib = d.get("library") or {}
             packets = lib.get("packets") or []
             history_rows = sum(int(pk.get("rows") or 0)
@@ -2460,7 +2523,8 @@ class Window(QMainWindow):
             return
         self._learning_signature = signature
         if hasattr(self, "learn_map"):
-            self.learn_map.set_data(d.get("map") or {})
+            self.learn_map.set_data(
+                d.get("map_graph") or d.get("map") or {})
         review, since = d.get("review"), d.get("since") or {}
         bodies, line = self._learn_bodies, self._learn_line
         for key in ("reviewed", "found", "changed", "picks", "results"):
@@ -2548,6 +2612,22 @@ class Window(QMainWindow):
             lay = bodies["acc_" + lane]
             _clear(lay)
             card = acc_cards.get(lane) or {}
+            if card.get("verdict"):
+                line(lay, card["verdict"], "verdict")
+            lines = list(card.get("lines") or [])
+            if not lines:
+                line(lay, "Nothing saved yet.", "note")
+            for text in lines[:5]:
+                line(lay, text, "why")
+            lay.addStretch()
+        # Own-past tracking cards: same shape, verdict first.
+        track_cards = {c.get("lane"): c for c in
+                       d.get("tracking_cards") or []
+                       if isinstance(c, dict)}
+        for lane in ("kalshi", "polymarket", "coins"):
+            lay = bodies["track_" + lane]
+            _clear(lay)
+            card = track_cards.get(lane) or {}
             if card.get("verdict"):
                 line(lay, card["verdict"], "verdict")
             lines = list(card.get("lines") or [])
@@ -2907,6 +2987,9 @@ class Window(QMainWindow):
         inner.addLayout(row)
         lay.addWidget(frame)
 
+        if IS_WINDOWS:
+            self._real_money_card(lay)
+
         frame, inner = _card(margins=(14, 6, 14, 7))
         inner.addWidget(_text("Stop", "cardTitle"))
         self.stop_label = _text("", "guide")
@@ -2964,6 +3047,191 @@ class Window(QMainWindow):
         self.watcher_label.setText(
             self._watcher_text or note
             or "Keeps checking with this window closed.")
+        if IS_WINDOWS:
+            self._refresh_real_card()
+
+
+    # -- Real money (Windows build only) ------------------------------
+    # Everything in this section is reachable only when IS_WINDOWS;
+    # the Linux build never shows it and realmode refuses to change
+    # state anywhere else anyway. Keys go straight into the DPAPI
+    # vault (keyvault) -- the window never writes them anywhere else
+    # and never displays a secret back.
+
+    def _real_money_card(self, lay):
+        frame, inner = _card(margins=(14, 6, 14, 7))
+        inner.addWidget(_text("Real money (Windows)", "cardTitle"))
+        inner.addWidget(_text(
+            "Paper is how DUBHUB starts and how it stays until you "
+            "flip the Paper / Real switch at the top of the app. "
+            "Real mode runs the same screens and the same swarm; "
+            "only the orders are real -- and the whole app changes "
+            "color so the mode is never in doubt. Keys are stored "
+            "on this PC only, in Windows protected storage -- "
+            "never in the database, never in a log.", "guide"))
+        self.real_status = _text("", "plainText")
+        inner.addWidget(self.real_status)
+        row = QHBoxLayout()
+        row.setSpacing(7)
+        key_btn = QPushButton("Add or replace a venue key\u2026")
+        key_btn.clicked.connect(self._real_key_dialog)
+        row.addWidget(key_btn)
+        balances_btn = QPushButton("See real balances")
+        balances_btn.clicked.connect(self._real_show_balances)
+        row.addWidget(balances_btn)
+        stop_real = QPushButton("Stop all real lanes")
+        stop_real.setObjectName("stopButton")
+        stop_real.clicked.connect(self._real_stop_all)
+        row.addWidget(stop_real)
+        row.addStretch()
+        inner.addLayout(row)
+        lay.addWidget(frame)
+
+    def _refresh_real_card(self):
+        label = getattr(self, "real_status", None)
+        if label is None:
+            return
+        from . import keyvault, realmode
+        state = realmode.mode_state(self.data)
+        lines = []
+        for lane in realmode.LANES:
+            row = state["lanes"][lane]
+            lines.append("%s: %s" % (
+                lane, "REAL" if row["enabled"] else "PAPER"))
+        saved = keyvault.venues_saved(self.data)
+        lines.append("Keys saved on this PC: %s"
+                     % (", ".join(saved) if saved else "none"))
+        if state["halted"]:
+            lines.append("Real money is HALTED -- no real orders.")
+        label.setText("\n".join(lines))
+
+    def _sync_real_mode_ui(self):
+        """Make the whole window match the real ledger's mode: the
+        top switch position, the banner, and the app-wide theme.
+        Paper = the normal theme; Real = the same app shifted red
+        with REAL MONEY on screen. Called on every refresh, so a
+        mode left on (or a halt set by the watcher) shows itself."""
+        banner = getattr(self, "real_banner", None)
+        if banner is None:
+            return
+        try:
+            from . import realmode
+            mark = realmode.marker(self.data)
+        except Exception:
+            mark = None
+        real = mark is not None
+        switch = getattr(self, "mode_switch", None)
+        if switch is not None:
+            switch.blockSignals(True)
+            switch.setChecked(real)
+            switch.setText("REAL MONEY" if real else "PAPER")
+            switch.blockSignals(False)
+        if real != getattr(self, "_real_theme", False):
+            self._real_theme = real
+            app = QApplication.instance()
+            if app is not None:
+                app.setStyleSheet(stylesheet(real))
+            self.update()
+        if not real:
+            banner.setVisible(False)
+            self.top_note.setText("fake money only")
+            return
+        banner.setText("\u26a0 %s -- %s" % (mark["text"], mark["detail"]))
+        banner.setVisible(True)
+        self.top_note.setText("REAL MONEY is on -- see the banner")
+
+    # Backwards-compatible name: refresh paths call this.
+    _sync_real_banner = _sync_real_mode_ui
+
+    def _on_mode_switch(self, on):
+        """The top Paper/Real switch was flipped. One click: the
+        ledger flips every lane, then the whole window follows."""
+        from . import realmode
+        try:
+            realmode.set_app_mode(self.data, bool(on))
+        except Exception as exc:
+            self._say("Real money", str(exc))
+        self._refresh_real_card()
+        self._sync_real_mode_ui()
+
+    def _real_key_dialog(self):
+        from . import keyvault, realexec
+        venues = ("kalshi", "polymarket", "kraken", "binanceus",
+                  "bitstamp", "gemini", "coinbase")
+        venue, ok = QInputDialog.getItem(
+            self, "Venue key", "Which venue is this key for?",
+            list(venues), 0, False)
+        if not ok:
+            return
+        self._say("Trade-only key", realexec.VENUE_KEY_HELP[venue])
+        public_id, ok = QInputDialog.getText(
+            self, "%s key" % venue,
+            "Public id (Kalshi key id / API key / Coinbase key name "
+            "/ wallet address label):")
+        if not ok or not public_id.strip():
+            return
+        secret, ok = QInputDialog.getText(
+            self, "%s secret" % venue,
+            "Secret (private key / API secret). It is stored only in "
+            "Windows protected storage on this PC:",
+            QLineEdit.Password)
+        if not ok or not secret:
+            return
+        try:
+            keyvault.put(self.data, venue, public_id.strip(),
+                         secret.encode())
+            okk, msg = realexec.check_key_permissions(self.data, venue)
+        except Exception as exc:
+            self._say("Venue key", str(exc))
+            return
+        if not okk:
+            try:
+                keyvault.delete(self.data, venue)
+            except Exception:
+                pass
+            self._say("Venue key refused", msg)
+            return
+        self._say("Venue key saved",
+                  "Saved for %s on this PC only. %s" % (venue, msg))
+        self._refresh_real_card()
+
+    def _real_show_balances(self):
+        from . import realexec
+        try:
+            balances = realexec.real_balances(self.data)
+        except Exception as exc:
+            self._say("Real balances", str(exc))
+            return
+        if not balances:
+            self._say("Real balances",
+                      "No venue keys are saved on this PC yet.")
+            return
+        lines = []
+        for venue, rows in balances.items():
+            lines.append("%s: %s" % (venue, rows))
+        self._say("Real balances (from the venues)", "\n".join(lines))
+
+    def _real_stop_all(self):
+        from . import realexec
+        if QMessageBox.question(
+                self, "Stop all real lanes?",
+                "Halt real money and cancel every open real order "
+                "the venues allow cancelling? Positions are not "
+                "dumped.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            summary = realexec.stop_all_real(self.data)
+        except Exception as exc:
+            self._say("Stop all real lanes", str(exc))
+            return
+        self._say("Stop all real lanes",
+                  "Real money is halted. %d open order(s) canceled, "
+                  "%d could not be canceled."
+                  % (len(summary["canceled"]), len(summary["failed"])))
+        self._refresh_real_card()
+        self._sync_real_banner()
 
     def _show_today(self):
         from .daily_report import daily_report
@@ -3174,6 +3442,13 @@ class Window(QMainWindow):
             self._say("Emergency Stop",
                       "That did not stop: %s. Nothing was changed." % exc)
             return False
+        if IS_WINDOWS:
+            try:
+                from . import realmode, realexec
+                if realmode.any_real(self.data):
+                    realexec.stop_all_real(self.data)
+            except Exception:
+                pass
         self.refresh_all()
         self._sync_recording()
         if show:
@@ -3897,6 +4172,7 @@ class Window(QMainWindow):
         return {"ok": False, "message": "Nothing is here."}
 
     def _refresh_phone_line(self):
+        self._sync_real_banner()
         status = self.phone_deck.status()
         self.phone_btn.setText("Phone on" if status["running"]
                                else "Phone")

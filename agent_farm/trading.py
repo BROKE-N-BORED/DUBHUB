@@ -14,10 +14,10 @@ order. Public read-only data and paper money only. The Kalshi paper
 book never mixes with production or template money.
 """
 from .timeutil import (format_time as _local_time, local_date,
-                      local_datetime, parse_saved_time)
+                      local_datetime, parse_saved_time, saved_stamp)
+from .platform_layer import lock_handle, unlock_handle
 import bisect
 import contextlib
-import fcntl
 import hashlib
 import inspect
 import json
@@ -36,6 +36,7 @@ from pathlib import Path
 
 from .control import (entries_held, hold_reason, kalshi_variant_id,
                       paper_capital_verdict)
+from . import https_ctx
 
 KALSHI_BASE = "https://external-api.kalshi.com/trade-api/v2"
 SERIES = "KXBTC15M"
@@ -402,7 +403,7 @@ def http_get_json(url, timeout=15):
     req = urllib.request.Request(url, headers={
         "User-Agent": "Agent-Farm/1.3 (read-only public data)",
         "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with https_ctx.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -521,18 +522,18 @@ class RateLimitedGetter:
         if not self.state_path:
             yield; return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(str(self.state_path) + ".lock", "a+")
+        handle = open(str(self.state_path) + ".lock", "a+", encoding="utf-8")
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            lock_handle(handle)
             yield
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN); handle.close()
+            unlock_handle(handle); handle.close()
 
     def _load_state(self):
         if not self.state_path or not self.state_path.exists():
             return
         try:
-            d = json.loads(self.state_path.read_text() or "{}")
+            d = json.loads(self.state_path.read_text(encoding="utf-8") or "{}")
         except Exception:
             return
         self._kalshi_requests = []
@@ -557,7 +558,7 @@ class RateLimitedGetter:
             "requests": self._kalshi_requests[-400:],
             "paused_until": self.kalshi_paused_until,
             "streak": self.kalshi_429_streak,
-            "last_429": self._last_429}))
+            "last_429": self._last_429}), encoding="utf-8")
         tmp.replace(self.state_path)
 
     def refresh_kalshi_state(self):
@@ -1944,7 +1945,7 @@ class TradingHive:
             "INSERT INTO approvals(kind,detail,payload,created) "
             "VALUES('trade_exit',?,?,?)",
             (detail, json.dumps(payload, default=str),
-             local_datetime(now).strftime("%Y-%m-%d %H:%M:%S %Z")))
+             saved_stamp(now)))
         self.audit("exit_approval", detail, payload, ts=now)
         return {"approval_id": approval_id, "created": True,
                 "updated": False, "changed": True,
@@ -4195,9 +4196,9 @@ class TradingHive:
         # operating system frees the lock if a process dies, so
         # it can never wedge recording off.
         handle = open(Path(self.farm.data_dir) / "recording-poll.lock",
-                      "a+")
+                      "a+", encoding="utf-8")
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_handle(handle, nonblocking=True)
         except BlockingIOError:
             handle.close()
             r = PollResult(ts=now)
@@ -4291,7 +4292,7 @@ class TradingHive:
             self._record_integrated_cycle(result, now)
             return result
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            unlock_handle(handle)
             handle.close()
 
     def _record_integrated_cycle(self, result, now):

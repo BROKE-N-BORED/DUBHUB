@@ -36,6 +36,8 @@ import shutil
 import subprocess
 import time
 
+from .platform_layer import IS_WINDOWS, toast_available, windows_toast
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS trade_exit_alerts(
  id INTEGER PRIMARY KEY, approval_id INTEGER NOT NULL UNIQUE,
@@ -190,6 +192,15 @@ def desktop_notify(title, body, runner=None, which=None):
     if os.environ.get(DISABLE_ENV) == "1":
         return {"status": "unavailable",
                 "detail": "Desktop notifications are turned off here."}
+    if IS_WINDOWS:
+        sent, detail = windows_toast(
+            _clean(title, 120) or TITLE, _clean(body, 400))
+        if sent:
+            return {"status": "sent",
+                    "detail": "Desktop notification sent."}
+        return {"status": "failed",
+                "detail": "The desktop notification did not run "
+                          "(%s). The alert shows in the app." % detail}
     tool = (which or shutil.which)("notify-send")
     if not tool:
         return {"status": "unavailable",
@@ -200,7 +211,7 @@ def desktop_notify(title, body, runner=None, which=None):
            _clean(title, 120) or TITLE, _clean(body, 400)]
     try:
         done = (runner or subprocess.run)(
-            cmd, capture_output=True, text=True,
+            cmd, capture_output=True, text=True, errors="replace",
             timeout=NOTIFY_TIMEOUT)
     except Exception as e:
         return {"status": "failed",
@@ -266,6 +277,20 @@ def alert_delivery_state(which=None):
     No phone route or credentials exist in this app, so phone is
     never claimed. Desktop bubble only where notify-send really is;
     otherwise in-app only, in plain words on the trade's own plan."""
+    if IS_WINDOWS:
+        if os.environ.get(DISABLE_ENV) == "1" or not toast_available(which):
+            return {"route": "in_app_only", "phone": False,
+                    "desktop": False,
+                    "text": "Alerts for this trade show in the app only "
+                            "-- no desktop bubble here and no phone "
+                            "alert is connected. If you are not looking "
+                            "at the app you may not see it in time, and "
+                            "Ask me first still sells nothing."}
+        return {"route": "desktop_and_in_app", "phone": False,
+                "desktop": True,
+                "text": "Alerts for this trade show in the app and as a "
+                        "desktop notification on this computer. No phone "
+                        "alert is connected."}
     if os.environ.get(DISABLE_ENV) == "1" or not (which or shutil.which)(
             "notify-send"):
         return {"route": "in_app_only", "phone": False,

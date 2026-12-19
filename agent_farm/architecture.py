@@ -662,6 +662,11 @@ def history_cycle(farm, now=None):
         out["librarian"] = run_librarian(farm, now)
     except Exception as e:
         out["error"] = "%s: %s" % (type(e).__name__, e)
+    try:
+        from . import allocation
+        out["allocation"] = allocation.review_all(farm, now)
+    except Exception as e:
+        out["allocation_error"] = "%s: %s" % (type(e).__name__, e)
     return out
 
 

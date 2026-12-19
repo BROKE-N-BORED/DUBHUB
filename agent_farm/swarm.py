@@ -55,6 +55,7 @@ one worker ever -- how the paced polls are wrapped, so the swarm can
 never double-call a rate-limited lane).
 """
 from .timeutil import local_datetime
+from .platform_layer import is_link, memory_info
 import hashlib
 import json
 import math
@@ -378,17 +379,7 @@ def detect_resources():
     roughly 640 MB a worker, so a busy farm slows its queue instead
     of swallowing the machine. One worker can always run.
     """
-    total = available = 0
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            key, _, value = line.partition(":")
-            if key in ("MemTotal", "MemAvailable"):
-                if key == "MemTotal":
-                    total = int(value.strip().split()[0]) * 1024
-                else:
-                    available = int(value.strip().split()[0]) * 1024
-    except Exception:
-        pass
+    total, available = memory_info()
     cpu = os.cpu_count() or 1
     return {"cpu": cpu, "total_bytes": total,
             "available_bytes": available,
@@ -461,7 +452,10 @@ def _item_label(item):
                 return str(item[key])
         return "one item"
     text = str(item)
-    return Path(text).name or text if "/" in text else text
+    if "/" in text or "\\" in text:
+        return text.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] \
+            or text
+    return text
 
 
 class Swarm:
@@ -1182,7 +1176,8 @@ class Swarm:
                                    + ", ".join(facts["missing"]) + ".")
         elif lead in ("templates", "files"):
             paths = [i for i in c["items"]
-                     if isinstance(i, str) and ("/" in i or i.startswith("~"))]
+                     if isinstance(i, str) and ("/" in i or "\\" in i
+                                                or i.startswith("~"))]
             paths += [i.get("path") or i.get("folder") for i in c["items"]
                       if isinstance(i, dict) and (i.get("path")
                                                   or i.get("folder"))]
@@ -2083,7 +2078,9 @@ def _result_skipped(results):
 
 def _database_ok(path):
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % Path(str(path)), uri=True)
+        con = sqlite3.connect(
+            Path(str(path)).expanduser().resolve().as_uri()
+            + "?mode=ro", uri=True)
         try:
             return [str(r[0]) for r in con.execute("PRAGMA quick_check")] \
                 == ["ok"]
@@ -2109,7 +2106,8 @@ def _inventory(item, templates):
     kinds, capped = {}, False
     for base, dirs, names in os.walk(root, followlinks=False):
         dirs[:] = [d for d in dirs if not d.startswith(".")
-                   and d != "__pycache__"]
+                   and d != "__pycache__"
+                   and not is_link(Path(base) / d)]
         for name in names:
             if name.startswith("."):
                 continue

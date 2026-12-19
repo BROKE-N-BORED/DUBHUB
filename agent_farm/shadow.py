@@ -955,7 +955,7 @@ def import_daily_cache(farm, directory, now=None):
             continue
         rows = [(COIN_SOURCE, symbol, float(r[0]), float(r[3]),
                  float(r[2]), float(r[1]), float(r[4]), float(r[5]))
-                for r in json.loads(path.read_text())
+                for r in json.loads(path.read_text(encoding="utf-8"))
                 if len(r) >= 6 and float(r[0]) + DAY <= now
                 and min(float(r[1]), float(r[2]), float(r[3]),
                         float(r[4])) > 0]

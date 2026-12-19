@@ -768,7 +768,7 @@ class SpotLanes:
         out = {k: fnum(self.farm.get_setting("spot_" + k, ""))
                for k in SPOT_FIELDS}
         out["loss_policy"] = self.farm.get_setting("spot_loss_policy", "")
-        out["vault_pct"] = chosen_vault_pct(self.farm)
+        out["vault_pct"] = chosen_vault_pct(self.farm, "coins")
         return out
 
     def save_settings(self, values):
@@ -1021,7 +1021,7 @@ class SpotLanes:
                            "ORDER BY id DESC", (SPOT_BOOK,))
         for r in rows:
             r["params"], r["lots"] = json.loads(r["params"]), json.loads(r["lots"])
-            (r["params"].get("cfg") or {})["vault_pct"] = chosen_vault_pct(self.farm)
+            (r["params"].get("cfg") or {})["vault_pct"] = chosen_vault_pct(self.farm, "coins")
         return rows
 
     def _store(self, c):

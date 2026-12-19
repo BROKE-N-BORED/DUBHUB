@@ -183,6 +183,24 @@ def accounts_view(farm, now=None):
             gov = {g["lane"]: g for g in gov if g}
     except Exception:
         gov = {}
+    # Per-platform paper accounts (v2.4.0): each platform's own
+    # balance and set-aside, from money.platform_money -- the
+    # same attribution the Home totals roll up.
+    platforms = None
+    try:
+        pm = money_mod.platform_money(farm.db, now)
+        if pm:
+            platforms = {"migrated": pm["migrated"],
+                         "rows": pm["platforms"],
+                         "totals": pm["totals"]}
+    except Exception:
+        platforms = None
+    alloc_lines = []
+    try:
+        from . import allocation
+        alloc_lines = allocation.analyst_status(farm, now)
+    except Exception:
+        alloc_lines = []
     proof = _proof_lines(farm, now)
     return {
         "now": now,
@@ -194,6 +212,8 @@ def accounts_view(farm, now=None):
                    "open_count": uni["open_count"],
                    "mismatch": uni["reconciliation_mismatch"]}
                   if uni else None),
+        "platforms": platforms,
+        "allocation_lines": alloc_lines,
         "lanes": lanes,
         "watched": watched,
         "governor": gov,
@@ -205,10 +225,13 @@ def accounts_view(farm, now=None):
                       "check; no money connected, no keys, nothing "
                       "deposited.",
             "balance": 0.0}],
-        "plain": _plain(uni, lanes, watched, gov, farm)}
+        "plain": _plain(uni, lanes, watched, gov, farm,
+                        platforms=platforms,
+                        alloc_lines=alloc_lines)}
 
 
-def _plain(uni, lanes, watched, gov, farm=None):
+def _plain(uni, lanes, watched, gov, farm=None, platforms=None,
+           alloc_lines=None):
     if not uni:
         return ["No paper test has been started on this machine "
                 "yet, so there is no account to show."]
@@ -218,6 +241,23 @@ def _plain(uni, lanes, watched, gov, farm=None):
              % (uni["worth"], uni["cash"], uni["in_trades"],
                 uni["vault"], uni["started"],
                 uni["finished_result"], uni["finished_count"])]
+    if platforms and platforms.get("migrated"):
+        labels = {"kalshi": "Kalshi", "polymarket": "Polymarket",
+                  "coins": "Coins",
+                  "price_gaps": "Price gaps / complete sets"}
+        for key in ("kalshi", "polymarket", "coins",
+                    "price_gaps"):
+            d = platforms["rows"][key]
+            lines.append(
+                "%s account: $%.2f total -- $%.2f cash free, "
+                "$%.2f in trades, $%.2f set aside (started "
+                "with $%.2f of the pot; finished net $%+.2f "
+                "over %d trades)."
+                % (labels[key], d["worth"], d["cash"],
+                   d["in_trades"], d["vault"], d["start"],
+                   d["finished"], d["finished_count"]))
+    for line in (alloc_lines or []):
+        lines.append(line)
     for lane in lanes:
         rec = lane["record"]
         if rec is None:

@@ -1663,13 +1663,20 @@ class PolymarketLane:
         spread = (ask - book["best_bid"]
                   if book.get("best_bid") is not None else None)
         if edge < EDGE_BAR:
-            return None, ("on the real book: model %.1f%%, ask %.1fc, "
-                          "edge %.1fc after fees%s -- no trade"
-                          % (cand["model_prob"] * 100, ask * 100,
-                             edge * 100,
-                             ", spread %.1fc" % (spread * 100)
-                             if (spread or 0) > TRADE_MAX_SPREAD
-                             else ""))
+            why = ("on the real book: model %.1f%%, ask %.1fc, "
+                   "edge %.1fc after fees%s -- no trade"
+                   % (cand["model_prob"] * 100, ask * 100,
+                      edge * 100,
+                      ", spread %.1fc" % (spread * 100)
+                      if (spread or 0) > TRADE_MAX_SPREAD
+                      else ""))
+            if (band or {}).get("steering", {}).get("verdict") \
+                    == "pulled":
+                # The record says why the gap was not trusted:
+                # steering pulled the chance to the price, so
+                # there was no edge to take (accuracy.py).
+                why += " " + (band.get("plain") or "")
+            return None, why
         fee_share = (row["fee_rate"] or 0.0) * ask * (1.0 - ask)
         cost = ask + fee_share
         allowance = float(self._picks().effective_limits()

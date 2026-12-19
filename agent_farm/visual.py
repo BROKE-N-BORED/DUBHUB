@@ -2348,25 +2348,101 @@ LANE_NAMES = {"kalshi": "Kalshi", "polymarket": "Polymarket",
 
 
 class LearningMap(Anim):
-    """The learning record drawn as a living map: real sources on
-    the left, patterns and their changes in the middle, finished
-    trades whose result changed the next pick on the right.  Lines
-    stay inside one platform; the only cross-platform node is the
-    shared coordinator, labelled as such.  A pulse marks only the
-    newest real event in the record."""
+    """The learning system drawn as a living map, per platform.
+
+    v2.4.0: the data is the graph from learning_map.build_map --
+    for each platform a band of sources -> analysts ->
+    adjustments -> the picks they touched, with lines ONLY
+    where a recorded influence exists (an adjustment whose own
+    record names its evidence and its targets).  Pulses mark
+    the nodes of the newest recorded learning events (a review
+    completed, an adjustment applied, a pick graded) -- the
+    records decide what pulses, never a timer picking a box.
+    Tap any node for its plain words: what was reviewed, what
+    was found, what changed, which picks it touched, and the
+    results since the change.
+
+    Data without a "platforms" key (the pre-v2.4.0 shape) is
+    still rendered by the legacy layout below."""
     picked = Signal(object)
+
+    _COLS = ("source", "analyst", "adjustment", "pick")
+    _HEADS = ("DATA IT LEARNED FROM", "THE ANALYSTS",
+              "WHAT CHANGED", "PICKS IT TOUCHED")
 
     def __init__(self):
         super().__init__()
         self.data = {}
         self.nodes = []
+        self.edges = []
+        self.bands = []
         self.selected = None
 
     def set_data(self, data):
         self.data = data or {}
         self.update()
 
+    # -- graph layout -------------------------------------------------
+    def _graph_layout(self, w, h):
+        d = self.data
+        platforms = d.get("platforms") or {}
+        order = [p for p in ("kalshi", "polymarket", "coins")
+                 if p in platforms]
+        for p in platforms:
+            if p not in order:
+                order.append(p)
+        nodes, edges, bands = [], [], []
+        if not order:
+            self.nodes, self.edges, self.bands = nodes, edges, bands
+            return nodes
+        pulse_ids = set()
+        for ev in (d.get("events") or [])[:3]:
+            if ev.get("node_id"):
+                pulse_ids.add(ev["node_id"])
+        top = 40.0
+        band_h = (h - top - 8) / len(order)
+        col_x0 = 118.0
+        col_w = (w - col_x0 - 16) / 4.0
+        for bi, platform in enumerate(order):
+            by = top + bi * band_h
+            bands.append((platform, by, band_h))
+            slot = platforms.get(platform) or {}
+            by_kind = {}
+            for n in slot.get("nodes") or []:
+                by_kind.setdefault(n.get("kind"), []).append(n)
+            rects = {}
+            for ci, kind in enumerate(self._COLS):
+                group = by_kind.get(kind) or []
+                if not group:
+                    continue
+                avail = band_h - 34
+                step = min(58.0, avail / len(group))
+                x = col_x0 + ci * col_w
+                for i, n in enumerate(group):
+                    rect = QRectF(x + 4, by + 26 + i * step,
+                                  col_w - 10, max(24.0, step - 6))
+                    rects[n["id"]] = rect
+                    nodes.append({
+                        "kind": kind, "lane": platform,
+                        "id": n["id"],
+                        "title": str(n.get("title") or kind),
+                        "sub": str(n.get("sub") or ""),
+                        "detail": str(n.get("detail") or ""),
+                        "pulse": n["id"] in pulse_ids,
+                        "rect": rect})
+            for a, b in slot.get("edges") or []:
+                if a in rects and b in rects:
+                    edges.append((rects[a], rects[b], platform))
+        self.nodes, self.edges, self.bands = nodes, edges, bands
+        return nodes
+
     def _layout(self, w, h):
+        if "platforms" in (self.data or {}):
+            return self._graph_layout(w, h)
+        return self._legacy_layout(w, h)
+
+    # -- legacy layout (pre-v2.4.0 data shape) ------------------------
+    def _legacy_layout(self, w, h):
         d = self.data
         nodes = []
         top = 64
@@ -2391,13 +2467,16 @@ class LearningMap(Anim):
         for i, ptn in enumerate(patterns):
             found = " · ".join(ptn.get("found") or [])
             changed = " · ".join(ptn.get("changed") or [])
+            detail = ("Pattern: %s\nFound: %s\nChanged: %s"
+                      % (ptn.get("name"), found or "—",
+                         ptn.get("changed_text") or changed or "—"))
+            if ptn.get("results_since"):
+                detail += "\nResults since: %s" % ptn["results_since"]
             nodes.append({
                 "kind": "pattern", "lane": ptn.get("lane") or "shared",
                 "title": str(ptn.get("name") or "Pattern"),
                 "sub": changed or "no change",
-                "detail": ("Pattern: %s\nFound: %s\nChanged: %s"
-                           % (ptn.get("name"), found or "—",
-                              ptn.get("changed_text") or changed or "—")),
+                "detail": detail,
                 "rect": QRectF(col_x(1), top + i * step, col_w, step - 8)})
         touched = d.get("touched") or []
         n = max(len(touched), 1)
@@ -2417,6 +2496,8 @@ class LearningMap(Anim):
                 "pulse": bool(t.get("ts") and t.get("ts") == newest),
                 "rect": QRectF(col_x(2), top + i * step, col_w, step - 8)})
         self.nodes = nodes
+        self.edges = []
+        self.bands = []
         return nodes
 
     def mousePressEvent(self, e):
@@ -2428,7 +2509,19 @@ class LearningMap(Anim):
                 return
 
     def plain(self):
-        d = self.data
+        d = self.data or {}
+        if "platforms" in d:
+            parts = []
+            total = 0
+            for p in ("kalshi", "polymarket", "coins"):
+                slot = d["platforms"].get(p) or {}
+                n = len(slot.get("nodes") or [])
+                total += n
+                parts.append("%s %d" % (LANE_NAMES.get(p, p), n))
+            return ("Learning map · %d nodes (%s) · %d recorded "
+                    "learning events"
+                    % (total, " · ".join(parts),
+                       len(d.get("events") or [])))
         return ("Learning map · %s sources · %s patterns · %s picks touched"
                 % (len(d.get("sources") or []),
                    len(d.get("patterns") or []),
@@ -2436,12 +2529,73 @@ class LearningMap(Anim):
 
     def draw(self, p):
         panel(p, self.rect())
+        if "platforms" in (self.data or {}):
+            self._draw_graph(p)
+        else:
+            self._draw_legacy(p)
+
+    def _draw_graph(self, p):
+        w, h = self.width(), self.height()
+        nodes = self._layout(w, h)
+        text(p, QRectF(16, 8, w - 32, 20),
+             "LEARNING MAP — one band per platform; tap any box "
+             "for the plain words", 13, TEAL, True)
+        col_x0 = 118.0
+        col_w = (w - col_x0 - 16) / 4.0
+        for ci, head in enumerate(self._HEADS):
+            text(p, QRectF(col_x0 + ci * col_w + 4, 26, col_w - 8, 13),
+                 head, 9.5, DIM, True)
+        # Lines first, under the boxes: only the recorded edges.
+        p.save()
+        for ra, rb, platform in self.edges:
+            col = LANE_COLORS.get(platform, MUTED)
+            p.setPen(QPen(QColor(col.red(), col.green(),
+                                 col.blue(), 110), 1.6))
+            p.drawLine(int(ra.right()), int(ra.center().y()),
+                       int(rb.left()), int(rb.center().y()))
+        p.restore()
+        for platform, by, band_h in self.bands:
+            col = LANE_COLORS.get(platform, MUTED)
+            p.save()
+            p.setPen(QPen(QColor(col.red(), col.green(),
+                                 col.blue(), 60), 1.0))
+            p.drawLine(12, int(by + band_h - 2), w - 12,
+                       int(by + band_h - 2))
+            p.restore()
+            text(p, QRectF(14, by + 26, 96, 20),
+                 (LANE_NAMES.get(platform, platform) or "").upper(),
+                 12, col, True)
+        for node in nodes:
+            col = LANE_COLORS.get(node["lane"], MUTED)
+            rect = node["rect"]
+            sel = self.selected is node
+            chip(p, rect, QColor(10, 26, 23, 255),
+                 QColor(col.red(), col.green(), col.blue(),
+                        230 if sel else 120), 9)
+            if node.get("pulse"):
+                a = int(120 + 110 * (0.5 + 0.5 * math.sin(self.t * 3.2)))
+                p.setPen(QPen(QColor(col.red(), col.green(),
+                                     col.blue(), a), 2.2))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(rect.adjusted(-3, -3, 3, 3), 11, 11)
+            text(p, QRectF(rect.x() + 9, rect.y() + 4, rect.width() - 18, 16),
+                 node["title"], 11, col, True)
+            text(p, QRectF(rect.x() + 9, rect.y() + 21, rect.width() - 18,
+                           rect.height() - 24),
+                 node["sub"], 10, MUTED, False,
+                 Qt.AlignTop | Qt.AlignLeft, wrap=True)
+        if not nodes:
+            text(p, QRectF(16, 90, w - 32, 30),
+                 "No learning record yet — the map fills in from "
+                 "the first real review.", 13, MUTED, False,
+                 Qt.AlignCenter)
+
+    def _draw_legacy(self, p):
         w, h = self.width(), self.height()
         nodes = self._layout(w, h)
         text(p, QRectF(16, 8, w - 32, 20),
              "LEARNING MAP — tap any box for the plain words", 13,
              TEAL, True)
-        # Shared coordinator: the one cross-platform node, labelled.
         coord = QRectF(w / 2 - 210, 32, 420, 24)
         chip(p, coord, QColor(16, 34, 30, 255),
              QColor(MUTED.red(), MUTED.green(), MUTED.blue(), 140), 9)
@@ -2454,7 +2608,6 @@ class LearningMap(Anim):
             x = 16 + i * ((w - 48) / 3.0 + 8)
             text(p, QRectF(x, 60, (w - 48) / 3.0, 14), head, 10,
                  DIM, True)
-        # Lines first, under the boxes: same platform only.
         by_kind = {}
         for node in nodes:
             by_kind.setdefault(node["kind"], []).append(node)
@@ -2475,7 +2628,6 @@ class LearningMap(Anim):
                                int(pat["rect"].center().y()),
                                int(t["rect"].left()),
                                int(t["rect"].center().y()))
-            # coordinator to every pattern: the shared top acting.
             p.setPen(QPen(QColor(MUTED.red(), MUTED.green(),
                                  MUTED.blue(), 55), 1.2, Qt.DashLine))
             p.drawLine(int(coord.center().x()), int(coord.bottom()),
