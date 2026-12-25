@@ -125,6 +125,51 @@ class Chain(unittest.TestCase):
         self.assertTrue(settled)
         roles = [r["role"] for r in self.p.role_records(settled[0]["id"])]
         self.assertIn("Grader", roles); self.assertIn("Memory/Dreaming", roles)
+    def test_judging_timeout_keeps_committed_slices(self):
+        # 2026-12-20: a batch that ran past its time budget used
+        # to roll back EVERY candidate (the longer Kalshi lane
+        # discarded whole batches for two days). Now slices
+        # commit one by one: the candidates judged before the
+        # timeout stay judged, the rest are simply absent and
+        # their lane presents them again next cycle.
+        orig = type(self.p)._evaluate_batch
+        seen = []
+
+        def flaky(engine, cands, now, execute, deadline):
+            seen.extend(c["symbol"] for c in cands)
+            if "T2" in seen and any(c["symbol"] == "T2"
+                                    for c in cands):
+                raise TimeoutError("Judging ran out of its time "
+                                   "budget")
+            return orig(engine, cands, now, execute, deadline)
+
+        type(self.p)._evaluate_batch = flaky
+        try:
+            rows = self.p.evaluate(
+                [cand(symbol="T1"), cand(symbol="T2"),
+                 cand(symbol="T3")], self.now)
+        finally:
+            type(self.p)._evaluate_batch = orig
+        self.assertEqual([r["symbol"] for r in rows], ["T1"])
+        self.assertEqual([r["symbol"] for r in self.p.picks()],
+                         ["T1"])
+
+    def test_first_slice_timeout_still_raises(self):
+        # Nothing judged yet: the old honest failure stands, so
+        # the caller's own timeout handling decides what rests.
+        orig = type(self.p)._evaluate_batch
+
+        def always(engine, cands, now, execute, deadline):
+            raise TimeoutError("Judging ran out of its time budget")
+
+        type(self.p)._evaluate_batch = always
+        try:
+            with self.assertRaises(TimeoutError):
+                self.p.evaluate([cand(symbol="T9")], self.now)
+        finally:
+            type(self.p)._evaluate_batch = orig
+        self.assertEqual(self.p.picks(), [])
+
     def test_any_number_of_rules(self):
         self.farm.set_setting("dyn_rules",
             '[{"name":"Mine","min_edge_pct":4,"entry_minutes_left":5}]')

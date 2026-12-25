@@ -814,8 +814,11 @@ def derive_timing_fit(farm, now=None):
     duration, bounded to [0.5, 5.0] so pacing can neither burst
     nor stall: a slow machine's requests are already far apart,
     a fast machine's starts space by one typical reply.
-    pace_unit_seconds is the interval plus the non-page 95th
-    percentile -- what one more planned request costs a cycle.
+    pace_unit_seconds is what one more planned request costs a
+    cycle: the longer of the pacing interval and the median
+    request duration (starts are spaced by the interval, and a
+    request blocks for its own duration, so the two overlap --
+    they never add).
     page_limit shrinks the discovery page when a full page's
     measured cost (at the lane's real throughput: bytes per
     market over bytes per second) overruns a quarter of the
@@ -850,10 +853,21 @@ def derive_timing_fit(farm, now=None):
         if len(ds) >= 3:
             classes[cls] = _percentile(ds, 95)
             fit["call_seconds_" + cls] = classes[cls]
-    non_page = [float(r["duration_s"]) for r in ok
-                if r.get("path_class") != "markets_page"]
-    fit["pace_unit_seconds"] = fit["interval_seconds"] + (
-        _percentile(non_page, 95) if len(non_page) >= 3 else p95)
+    # One more planned request costs a cycle the time until the
+    # NEXT request can start: the longer of the pacing interval
+    # and a typical (median) request's own duration, because the
+    # getter blocks for the duration and pacing only ever waits
+    # out the remainder. The old unit added the interval (itself
+    # the median duration) to the non-page 95th percentile, so
+    # one slow class (the by-id lookup) priced EVERY request at
+    # ~27 s and a 42 s window planned exactly one request -- the
+    # closed-market check spent it and discovery never ran, for
+    # twelve hours straight on XP (2026-12-20). Worst cases are
+    # still guarded where they belong: _reserve refuses to START
+    # a call whose own class's 95th-percentile projection misses
+    # the deadline, and the getter's timeout ends any started
+    # call inside the window.
+    fit["pace_unit_seconds"] = max(fit["interval_seconds"], p50)
     pages = [r for r in ok if r.get("path_class") == "markets_page"
              and r.get("bytes") and r.get("items")]
     windows = [float(r["window_s"]) for r in farm.q(
@@ -1404,7 +1418,16 @@ class PolymarketLane:
         window = (deadline_ts - now) if deadline_ts else POLL_SECONDS
         if window <= 0:
             return caller_max
-        return max(1, min(int(caller_max), int(window // float(unit))))
+        # Floor of two is the cycle's own core arithmetic, not a
+        # governing value: a full check is a closed-market lookup
+        # plus the discovery page, and a cap of one lets whichever
+        # runs first starve the other outright (XP, 2026-12-20:
+        # cap 1, the lookup spent it, no scan for twelve hours).
+        # The floor only lets the core calls be ATTEMPTED --
+        # _reserve still refuses any whose own projected finish
+        # misses the deadline.
+        return max(min(2, int(caller_max)),
+                   min(int(caller_max), int(window // float(unit))))
 
     def _page_size(self, market_limit):
         """The discovery page size: the derived fit when there is
@@ -1479,10 +1502,12 @@ class PolymarketLane:
                     **bars):
         """One bounded check: settle, fill, discover, judge, trade.
 
-        At most max_requests network requests, in money-first order:
+        At most max_requests network requests, in this order:
         one closed-market lookup for traded/watched markets (the
-        open pages can never show a result), pending fill books,
-        the general page, the crypto-tag page when paper is on,
+        open pages can never show a result), the general discovery
+        page (the check's core -- fetched before position books so
+        they can never starve it, 2026-12-20), open-position and
+        pending fill books, the crypto-tag page when paper is on,
         then real books for passing candidates before watch-list
         books. None started unless its projected finish is inside
         deadline_ts, none at all while paused or stopped, nothing
@@ -1606,7 +1631,13 @@ class PolymarketLane:
                 "AND m.end_ts IS NOT NULL AND m.end_ts<? LIMIT 100",
                 (now,))]
             ids = list(dict.fromkeys(ids + watched))[:100]
-        if ids and remaining() >= (1 if rows_open else 2):
+        # A full check owes discovery one request after this
+        # lookup, so the lookup only runs with at least two left;
+        # a care-only check is the lookup's own job and may spend
+        # its last one. (Before this, with a derived cap of one,
+        # this lookup spent the whole check and the market scan
+        # never ran -- XP, 2026-12-20.)
+        if ids and remaining() >= (1 if care_only else 2):
             page, ok = fetch(lambda: self.client.markets_by_id(
                 ids, deadline_ts))
             if ok and isinstance(page, list):
@@ -1623,7 +1654,24 @@ class PolymarketLane:
                 self._meta("last_closed_check", now)
                 if self._picks():
                     paper["settled"] += self._settle_local(now)
-        # Money already in comes before discovery: every open
+        # Discovery's first page is fetched BEFORE the position
+        # books below (2026-12-20 fix): the scan is this check's
+        # core work, and fetching it after the closed lookup and
+        # the open-position books let those spend the whole
+        # request room first -- on XP the scan then never ran at
+        # all for twelve hours, so no fresh analysis existed and
+        # the open trades could not be managed against current
+        # markets. The page is one request; the books still get
+        # everything after it in the same check, and a page
+        # failure is held (not returned) until the books have had
+        # their turn, then reported exactly as before.
+        page = None
+        page_ok = False
+        page_size = self._page_size(market_limit)
+        if not care_only:
+            page, page_ok = fetch(lambda: self.client.markets(
+                page_size, deadline_ts))
+        # Money already in: every open
         # trade gets its real book on this check when the existing
         # request budget allows, whether or not discovery happens
         # to list it and whatever its price is.  That one book is
@@ -1707,10 +1755,7 @@ class PolymarketLane:
                             now, ok=result["ok"],
                             advance=really_stopped)
             return result
-        page_size = self._page_size(market_limit)
-        page, ok = fetch(lambda: self.client.markets(
-            page_size, deadline_ts), core=True)
-        if not ok or not isinstance(page, list):
+        if not page_ok or not isinstance(page, list):
             result["requests"] = self._request_count() - before
             if not result["status"]:
                 if isinstance(page, tuple):

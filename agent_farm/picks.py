@@ -2145,19 +2145,20 @@ class PickChain:
 
     def evaluate(self, cands, now=None, execute="pending",
                  deadline=None):
-        """Judge a batch whole, or not at all.
+        """Judge a batch in committed slices (2026-12-20).
 
-        One transaction for every pick, gate, sizing, plan and each
-        trade's own keeper record, with one commit at the end. That
-        is the fix for the fifteen live coin picks of 2026-12-15:
-        each role used to commit on its own (about eighty commits a
-        coin batch, on a disk measured near 0.4 seconds a commit),
-        survivors stayed 'judging' until the whole batch was sized,
-        and the minute kill landed inside it. Now a kill, a crash,
-        an exception or the time budget rolls the batch back -- no
-        pick, no keeper, no money -- and one commit is also why the
-        batch fits its minute. Recovery of older interrupted work
-        runs first, in its own transactions.
+        One transaction per slice for every pick, gate, sizing,
+        plan and each trade's own keeper record of that slice, with
+        one commit at each slice's end. That keeps the fix for the
+        fifteen live coin picks of 2026-12-15 (each role used to
+        commit on its own -- about eighty commits a coin batch, on
+        a disk measured near 0.4 seconds a commit) without the
+        all-or-nothing failure that replaced it: a kill, a crash,
+        an exception or the time budget rolls back only the slice
+        in flight, slices already committed stay judged, and the
+        unjudged rest are absent from the result so their lanes
+        present them again next cycle. Recovery of older
+        interrupted work runs first, in its own transactions.
 
         The batch holds the farm lock and the writer while it does
         local math only (no network is touched here); the deadline
@@ -2196,10 +2197,57 @@ class PickChain:
         cands = self.ranked_portfolio(cands, now)
         deadline = self._judge_deadline(now, deadline)
         self._check_deadline(deadline)
+        # Judged in slices, not all-or-nothing (2026-12-20): the
+        # batch used to be ONE transaction, so on the slow disk a
+        # batch that ran past its time budget rolled back EVERY
+        # candidate -- the longer Kalshi lane discarded whole
+        # batches for two days and no pick ever landed. Now each
+        # slice commits on its own: a slice is one candidate until
+        # this batch's own measured per-candidate time says a
+        # bigger slice fits the time left, and when the budget
+        # runs out the slices already judged STAY judged -- the
+        # rest are simply not in the returned list, so their lanes
+        # present them again next cycle instead of the whole batch
+        # being put back. A timeout in the FIRST slice still
+        # raises, exactly as before: nothing was judged, and the
+        # caller's own timeout handling decides what rests.
+        judged = []
+        idx = 0
+        slice_size = 1
+        while idx < len(cands):
+            chunk = cands[idx:idx + slice_size]
+            started = self._monotonic()
+            try:
+                out = self._evaluate_chunk(chunk, now, execute,
+                                           deadline)
+            except TimeoutError:
+                if judged:
+                    break
+                raise
+            judged.extend(out)
+            idx += len(chunk)
+            left = deadline - self._monotonic()
+            if left <= 0:
+                break
+            per = (self._monotonic() - started) / max(1, len(chunk))
+            if per > 0:
+                slice_size = max(1, min(len(cands) - idx,
+                                        int(left / per)))
+            else:
+                slice_size = len(cands) - idx
+        return judged
+
+    def _evaluate_chunk(self, cands, now, execute, deadline):
+        """One slice of a batch, atomically: every pick, gate,
+        sizing, plan and keeper record of the slice in one
+        transaction with one commit -- the discipline that fixed
+        the eighty-commits-a-batch disk problem -- but the slice,
+        not the whole batch, is the unit that a kill, a crash or
+        the time budget can roll back."""
         with self.farm.lock:
             if self.farm.db.in_transaction:
                 # A caller already owns a transaction; joining it
-                # keeps the batch atomic with that caller's work.
+                # keeps the slice atomic with that caller's work.
                 self._in_batch = True
                 try:
                     out = self._evaluate_batch(cands, now, execute,
