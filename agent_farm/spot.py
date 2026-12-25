@@ -1233,7 +1233,27 @@ class SpotLanes:
         move = (horizon["setup_move_pct"] if horizon else
                 learned["setup_move_share"] * (scan.get("atr_pct") or 0.0)
                 * math.sqrt(limit / HOUR))
-        if spread > learned["scan_max_spread_pct"] or move - costs <= 0:
+        # The regime consumer (coin_regime.py): the spot-history
+        # regime packets, read at last by the lane they were
+        # measured for. Where this coin's regime fit never beat
+        # its own base rate out-of-sample and the matching
+        # cell's measured forward return is negative, that
+        # measured headwind joins the costs the move must clear
+        # -- the counter direction only; a proven or neutral
+        # cell changes nothing here, and no reading at all
+        # (too few candles, no packets) judges exactly as
+        # before. The reading rides the campaign's record.
+        regime = None
+        try:
+            from . import coin_regime as _coin_regime
+            regime = _coin_regime.campaign_regime_check(
+                self.farm, product, self.candles(product),
+                limit / 3600.0, costs)
+        except Exception:
+            regime = None
+        extra_demand = (regime or {}).get("extra_demand_pct") or 0.0
+        if spread > learned["scan_max_spread_pct"] \
+                or move - costs - extra_demand <= 0:
             return refuse(
                 "Fresh recheck refused %s: %.3f%% setup move over "
                 "its own %.1f-hour limit against %.3f%% verified "
@@ -1242,10 +1262,16 @@ class SpotLanes:
                 "No longer hold is borrowed. No position, money "
                 "free."
                 % (product, move, limit / 3600.0, costs,
-                   fees["taker"] * 100, fees["maker"] * 100, spread))
+                   fees["taker"] * 100, fees["maker"] * 100, spread)
+                + ((" " + regime["plain"] + " The regime record "
+                    "adds %.3f%% of measured headwind to what the "
+                    "move had to clear." % extra_demand)
+                   if regime and extra_demand > 0 else ""))
         cfg["entry_atr_offset"] = learned["entry_atr_offset"]
         c = make_campaign(product, strategy, cfg, scan, now)
         c["params"]["strategy_variant_id"] = variant
+        if regime:
+            c["params"]["regime_evidence"] = regime
         if horizon:
             c["params"]["horizon_plan"] = horizon
         if strategy != "CYCLE_GRID" and ask > c["params"]["entry_limit"]:

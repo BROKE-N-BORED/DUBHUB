@@ -1172,8 +1172,17 @@ def review_all(farm, now, force=False):
     for platform in PLATFORMS:
         try:
             out[platform] = EdgeAnalyst(farm, platform).review(now)
-        except Exception:
-            out[platform] = []
+        except Exception as e:
+            # A failed analyst review is recorded, never silently
+            # an empty move list (audit 2026-12-20): the sibling
+            # analysts (allocation, governor, packet counters)
+            # all surface their per-platform errors in their
+            # result dicts; this one swallowed them, so a broken
+            # edge analyst looked exactly like a healthy one that
+            # chose not to move -- a worker failing in silence in
+            # the money path.
+            out[platform] = {"error": "%s: %s"
+                             % (type(e).__name__, e)}
     return out
 
 

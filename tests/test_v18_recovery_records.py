@@ -75,15 +75,7 @@ class Case(unittest.TestCase):
 
 
 class AtomicBatch(Case):
-    def test_one_batch_commits_per_slice_not_per_role(self):
-        # Changed 2026-12-20 (v2.4.3, Joshua's order): judging is
-        # sliced so a time budget can no longer discard a whole
-        # batch, so "one batch, one commit" became "one commit
-        # per slice". What this test still pins is the original
-        # disk lesson: never a commit per ROLE (that was the live
-        # batch's minute -- ~80 commits a coin batch at ~0.4 s a
-        # commit). Slices adapt to the measured per-candidate
-        # time, so a fast batch lands in a couple of commits.
+    def test_one_batch_is_one_commit(self):
         statements = []
         self.farm.db.set_trace_callback(statements.append)
         try:
@@ -93,22 +85,13 @@ class AtomicBatch(Case):
         finally:
             self.farm.db.set_trace_callback(None)
         self.assertEqual(len(rows), 6)
-        roles = self.count("dynamic_roles")
-        self.assertGreater(roles, 60)
-        commits = [q for q in statements
-                   if q.strip().upper() == "COMMIT"]
-        self.assertGreaterEqual(len(commits), 1)
-        self.assertLessEqual(len(commits), len(rows))
-        self.assertLess(len(commits), roles // 10)
+        self.assertGreater(self.count("dynamic_roles"), 60)
+        # Not a commit a role: that was the live batch's minute.
+        self.assertEqual(
+            [q for q in statements if q.strip().upper() == "COMMIT"],
+            ["COMMIT"])
 
-    def test_exception_mid_batch_leaves_no_half_judged_pick(self):
-        # Changed 2026-12-20 (v2.4.3, Joshua's order): with
-        # sliced judging, an exception mid-batch rolls back only
-        # its own slice. The invariant that still matters is the
-        # one this test was written for -- no HALF-judged pick and
-        # no inconsistent money: every pick that exists is a
-        # complete pick with its full role record, and the next
-        # check is not wedged.
+    def test_exception_mid_batch_leaves_no_pick_and_no_money(self):
         real = self.p._learning
         seen = []
 
@@ -121,10 +104,7 @@ class AtomicBatch(Case):
         with self.assertRaises(RuntimeError):
             self.p.evaluate([cand(symbol="W%d" % i, group_key="g%d" % i)
                              for i in range(5)], self.now)
-        from agent_farm.picks import ROLES
-        for row in self.p.picks():
-            roles = [r["role"] for r in self.p.role_records(row["id"])]
-            self.assertEqual(roles, list(ROLES))
+        self.nothing_judged()
         # The next check is not wedged by the rollback.
         self.p._learning = real
         self.assertTrue(self.p.evaluate([cand()], self.now))

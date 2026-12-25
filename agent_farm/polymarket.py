@@ -1406,7 +1406,8 @@ class PolymarketLane:
             pass
         return self.client.timing_fit
 
-    def _derived_request_cap(self, now, deadline_ts, caller_max):
+    def _derived_request_cap(self, now, deadline_ts, caller_max,
+                             floor=2):
         """How many requests this cycle may plan: the caller's
         bound, lowered to what the window it was actually
         offered can hold at the measured pace (one planned
@@ -1418,15 +1419,21 @@ class PolymarketLane:
         window = (deadline_ts - now) if deadline_ts else POLL_SECONDS
         if window <= 0:
             return caller_max
-        # Floor of two is the cycle's own core arithmetic, not a
+        # The floor is the cycle's own core arithmetic, not a
         # governing value: a full check is a closed-market lookup
-        # plus the discovery page, and a cap of one lets whichever
-        # runs first starve the other outright (XP, 2026-12-20:
-        # cap 1, the lookup spent it, no scan for twelve hours).
-        # The floor only lets the core calls be ATTEMPTED --
-        # _reserve still refuses any whose own projected finish
-        # misses the deadline.
-        return max(min(2, int(caller_max)),
+        # plus the discovery page plus one book for every open
+        # or pending position (the caller passes that count), and
+        # a cap below it lets whichever step runs first starve
+        # the rest outright (XP, 2026-12-20: cap 1, the lookup
+        # spent it and no scan ran for twelve hours; cap 2 after
+        # the first fix, the lookup and the page spent it and the
+        # open positions' books starved instead). The floor only
+        # lets the core calls be ATTEMPTED -- _reserve still
+        # refuses any whose own projected finish misses the
+        # deadline, and the persisted venue budget still bounds
+        # every request that actually starts.
+        floor = max(2, int(floor))
+        return max(min(floor, int(caller_max)),
                    min(int(caller_max), int(window // float(unit))))
 
     def _page_size(self, market_limit):
@@ -1548,8 +1555,16 @@ class PolymarketLane:
             return result
         before = self._request_count()
         self._refresh_timing_fit(now)
+        # The cycle's core work list, counted from the book
+        # itself: the closed lookup, the discovery page, and one
+        # real book per open or pending position. The derived
+        # cap may plan MORE than this, never less (see
+        # _derived_request_cap).
+        core_floor = 2 + len(self._paper_rows(("open",))) \
+            + len(self._paper_rows(("pending",)))
         max_requests = self._derived_request_cap(
-            now, deadline_ts, max_requests)
+            now, deadline_ts, max_requests,
+            floor=2 if care_only else core_floor)
         stopped = [""]      # a rate limit, or the core page failing
         no_more = [False]   # this check's request room is spent
         fail = ["", ""]     # how the last refused/failed call went
@@ -1668,18 +1683,48 @@ class PolymarketLane:
         page = None
         page_ok = False
         page_size = self._page_size(market_limit)
+        # Persistent discovery position (audit 2026-12-20, carried
+        # into v2.4.4 from the v246 audit build): the scan RESUMES
+        # at the offset recorded by the last check instead of
+        # restarting at the top of the list. Before this, every
+        # check re-fetched the same first pages; on a slow
+        # connection the derived request room ran out at the same
+        # place every cycle, so markets past the first pages were
+        # never scanned at all -- hours of "busy" cycles on XP
+        # that judged the same head of the list forever. The
+        # offset is this lane's own recorded position, not a bar:
+        # it advances by exactly what a check collected and wraps
+        # to the top only when a short page proves the list ended.
+        try:
+            start_offset = int(self._meta("discovery_offset") or 0)
+        except (TypeError, ValueError):
+            start_offset = 0
+        if start_offset < 0:
+            start_offset = 0
         if not care_only:
             page, page_ok = fetch(lambda: self.client.markets(
-                page_size, deadline_ts))
+                page_size, deadline_ts, offset=start_offset))
+            if page_ok and isinstance(page, list) and not page \
+                    and start_offset > 0:
+                # The recorded position is past the end of the
+                # list (it shrank, or the last check ended exactly
+                # on the boundary): wrap to the top and fetch that
+                # page as this check's core page instead of
+                # judging nothing.
+                start_offset = 0
+                page, page_ok = fetch(lambda: self.client.markets(
+                    page_size, deadline_ts, offset=0))
         # Money already in: every open
         # trade gets its real book on this check when the existing
         # request budget allows, whether or not discovery happens
         # to list it and whatever its price is.  That one book is
         # both the executable valuation and the planned-sale test.
-        # One request stays reserved for discovery.
+        # (No discovery reserve is held back here any more: the
+        # page was already fetched above, which is exactly why it
+        # moved ahead of these books.)
         booked = set()
         for pick in self._paper_rows(("open",)):
-            if remaining() < 2 or stopped[0]:
+            if remaining() < 1 or stopped[0]:
                 break
             signal = self.farm.one(
                 "SELECT * FROM polymarket_signals WHERE id=?",
@@ -1711,8 +1756,8 @@ class PolymarketLane:
                               "entries are held or Emergency Stop is "
                               "on. No fake money went in.", now)
                 continue
-            if remaining() < 2 or stopped[0]:
-                break       # discovery still gets its one request
+            if remaining() < 1 or stopped[0]:
+                break       # discovery was already fetched above
             signal = self.farm.one(
                 "SELECT * FROM polymarket_signals WHERE id=?",
                 (pick["external_id"],))
@@ -1792,12 +1837,23 @@ class PolymarketLane:
         while collected < int(market_limit) \
                 and len(page) >= page_size and not stopped[0]:
             nxt, ok = fetch(lambda: self.client.markets(
-                page_size, deadline_ts, offset=collected))
+                page_size, deadline_ts,
+                offset=start_offset + collected))
             if not ok or not isinstance(nxt, list) or not nxt:
                 break
             pages.append(nxt)
             collected += len(nxt)
             page = nxt
+        # Record where discovery stopped, whatever stopped it --
+        # budget, deadline, a short page, or the caller's limit --
+        # so the next check picks up there. A short final page
+        # means the list ended: the next check starts at the top.
+        try:
+            self._meta("discovery_offset",
+                       0 if len(page) < page_size
+                       else start_offset + collected)
+        except Exception:
+            pass    # a lost position write never loses the check
         if paper["on"] and remaining() >= 2 and not stopped[0]:
             tag = self._meta("crypto_tag_id")
             if not tag:

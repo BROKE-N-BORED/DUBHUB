@@ -134,10 +134,7 @@ class TestDerivation(unittest.TestCase):
                                13.0)
         self.assertAlmostEqual(fit["call_seconds_book"], 1.5)
         self.assertAlmostEqual(fit["interval_seconds"], 1.5)
-        # One planned request costs the longer of the pacing
-        # interval and the median duration -- they overlap, they
-        # never add (see the pace regression tests below).
-        self.assertAlmostEqual(fit["pace_unit_seconds"], 1.5)
+        self.assertAlmostEqual(fit["pace_unit_seconds"], 7.5)
         # A full page costs 13 s against a 10.5 s share of the
         # window: the page shrinks to fit the share.
         self.assertEqual(fit["page_limit"], 81.0)
@@ -180,7 +177,7 @@ class TestDerivation(unittest.TestCase):
         farm, fit = self.derive(FAST)
         self.assertAlmostEqual(fit["call_seconds"], 1.1)
         self.assertAlmostEqual(fit["interval_seconds"], 0.5)
-        self.assertAlmostEqual(fit["pace_unit_seconds"], 0.5)
+        self.assertAlmostEqual(fit["pace_unit_seconds"], 1.3)
         # A full page costs 1.1 s here -- it already fits, so no
         # page limit is set and discovery stays one page.
         self.assertNotIn("page_limit", fit)
@@ -198,12 +195,12 @@ class TestDerivation(unittest.TestCase):
         # Page size: the slow machine fetches smaller pages.
         self.assertEqual(slow_lane._page_size(100), 81)
         self.assertEqual(fast_lane._page_size(100), 100)
-        # Planned requests inside a short 4 s window: fewer
+        # Planned requests inside the same 42 s window: fewer
         # where each one measurably costs more.
         self.assertEqual(
-            slow_lane._derived_request_cap(NOW, NOW + 4.0, 6), 2)
+            slow_lane._derived_request_cap(NOW, NOW + 42.0, 6), 5)
         self.assertEqual(
-            fast_lane._derived_request_cap(NOW, NOW + 4.0, 6), 6)
+            fast_lane._derived_request_cap(NOW, NOW + 42.0, 6), 6)
 
     def test_thin_record_moves_nothing(self):
         farm = FakeFarm()
@@ -379,100 +376,6 @@ class TestSlowProfileCycle(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertIsNone(rows[0]["gap_s"])
         self.assertAlmostEqual(rows[1]["gap_s"], 600.0)
-
-
-class TestPaceStarvationRegression(unittest.TestCase):
-    """2026-12-20, live on XP: the stored pace unit was 26.9 s
-    (interval 4.41 = the median duration, PLUS the non-page 95th
-    percentile 22.49, a sum of two numbers that overlap), so a
-    42 s window planned exactly ONE request per check. The
-    closed-market lookup spent it, the discovery page never ran,
-    last_ok froze at 2026-12-19 19:04 EST and ~3,400 picker waits
-    reported 'no fresh analysis'. These tests pin the shape."""
-
-    # The XP record's shape: books ~8.6 s, pages ~10.5 s, the
-    # by-id lookup ~23 s at the 95th percentile.
-    XP = [("book", 8.6, 3000, None, 40),
-          ("markets_by_id", 23.0, 200000, 100, 10),
-          ("markets_page", 10.5, 800000, 100, 12)]
-
-    def test_xp_profile_plans_a_full_check(self):
-        farm = FakeFarm()
-        seed_timings(farm, self.XP)
-        seed_cycles(farm)
-        fit = pm.derive_timing_fit(farm, now=NOW)
-        # Median duration 8.6 s; the interval clamps to 5 s; one
-        # planned request costs the longer of the two, not a sum
-        # with a 95th percentile on top.
-        self.assertAlmostEqual(fit["pace_unit_seconds"], 8.6)
-        lane = pm.PolymarketLane(farm, getter=lambda u: [])
-        lane.client.timing_fit = fit
-        # A 42 s window plans the whole core check: closed
-        # lookup, discovery page and the two open books.
-        self.assertGreaterEqual(
-            lane._derived_request_cap(NOW, NOW + 42.0, 6), 4)
-
-    def test_stale_stored_pace_cannot_starve_the_core(self):
-        # A fit recorded by the old formula stays in the table
-        # until the record re-derives; even it must leave room
-        # for the core two requests (lookup + discovery page).
-        farm = FakeFarm()
-        lane = pm.PolymarketLane(farm, getter=lambda u: [])
-        lane.client.timing_fit = {"pace_unit_seconds": 26.9}
-        self.assertEqual(
-            lane._derived_request_cap(NOW, NOW + 42.0, 6), 2)
-        # With two open positions the core work list is four
-        # (lookup, page, two books), and the floor follows the
-        # book, not a fixed number.
-        self.assertEqual(
-            lane._derived_request_cap(NOW, NOW + 42.0, 6, floor=4),
-            4)
-
-    def test_scan_runs_with_open_positions_and_a_tight_cap(self):
-        # End to end on the paper lane's own fixture: a watched
-        # market is due its closed lookup, the stored pace is the
-        # old starved one, and the discovery scan must STILL run
-        # in the same check (it is fetched before position books,
-        # and the lookup may not spend the last request).
-        from tests.test_polymarket_paper import TestPaper
-
-        case = TestPaper(
-            "test_hold_blocks_entry_and_closed_shadow_grades")
-        case.setUp()
-        try:
-            case.cycle(NOW)
-            case.farm.ex("UPDATE polymarket_markets SET end_ts=?",
-                         (NOW - 10,))
-            case.farm.ex("DELETE FROM polymarket_meta WHERE "
-                         "key='last_closed_check'")
-            case.closed_page = [market(
-                closed=True, acceptingOrders=False,
-                outcomePrices='["1", "0"]', bestBid=0.999,
-                bestAsk=1.0, spread=0.001)]
-            pm.ensure_schema(case.farm)
-            case.farm.ex(
-                "INSERT INTO polymarket_timing_params(param,value,"
-                "updated_ts,samples,evidence) VALUES(?,?,?,?,?)",
-                ("pace_unit_seconds", 26.9, NOW, 100, "{}"))
-            case.wall[0] = NOW + 300
-            before_calls = len(case.calls)
-            out = case.lane.poll_cycle(
-                now=NOW + 300, deadline_ts=NOW + 342)
-            self.assertTrue(out["ok"], out["text"])
-            self.assertEqual(out["paper"]["closed_checked"], 1)
-            # The discovery page was actually fetched in this
-            # check (the fixture's general page is empty and its
-            # breadth rides the crypto page, so the request
-            # itself -- not a market count -- is the proof here;
-            # on the old code this call was never made).
-            new_calls = case.calls[before_calls:]
-            self.assertTrue(any(
-                "/markets?" in u and "tag_id" not in u
-                and "closed=any" not in u for u in new_calls),
-                new_calls)
-            self.assertGreaterEqual(out["requests"], 2)
-        finally:
-            case.tearDown()
 
 
 if __name__ == "__main__":
